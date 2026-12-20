@@ -1,0 +1,25 @@
+PASS reconstruction 44100 Hz, delay 512 samples, error 0.000
+PASS reconstruction 48000 Hz, delay 512 samples, error 0.000
+PASS reconstruction 96000 Hz, delay 1024 samples, error 0.000
+PASS reconstruction 192000 Hz, delay 2048 samples, error 0.000
+PASS guided calibration, room -55.000 dBFS, quiet -35.000 dBFS, normal -23.000 dBFS, loud -13.000 dBFS
+PASS stationary noise attenuation 6.847 dB (synthetic white noise, gate off)
+PASS reject invalid calibration
+PASS cancel calibration
+PASS gate attenuates low signal, passes strong speech surrogate
+PASS stereo random blocks, limiter and NaN protection; 0.321 seconds wall time for ~32 seconds audio
+PASS latency-aligned internal bypass
+PASS calibration restore across sample rates
+PASS independent compressor, rumble filter, de-esser and gain behavior (synthetic signals)
+PASS stereo impulse preserves distinct channels and exact reported delay
+PASS calibration command order and restore during capture
+PASS stereo noise metering and short clip detection
+PASS contaminated room and clipped loud speech preserve the active profile
+PASS brief room interruption tolerated without learning its spectrum
+PASS quiet speech with a fan surrogate, idle -20.924 dB, onset -0.001 dB, ending -0.000 dB
+PASS Auto EQ differentiates voice spectra and restores its settings
+PASS three manual EQ bands and independent Auto/Manual modes
+PASS soft knee, manual transfer curve, and automatic threshold and ratio
+PASS de-esser before compressor and limiter after gain
+PASS rapid tuning automation, bypass transitions and stereo isolation at 44.1 and 96 kHz
+ALL CORE TESTS PASSED

@@ -1,0 +1,45 @@
+name: Windows VST3 preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read project version
+        id: project
+        shell: pwsh
+        run: |
+          $version = ./TrapShack-Windows.ps1 -Action Version
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Configure, build, test
+        shell: pwsh
+        run: ./Build-Windows.ps1
+      - name: Validate VST3 host integration
+        uses: Tracktion/pluginval/validate@37d6a37bc752606c524f7f3febffc73e0945a740 # v2.0.0-beta3
+        with:
+          plugins: build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3
+          pluginval-version: v2.0.0-beta3
+          strictness-level: 5
+          report-dir: pluginval-reports
+          args: --skip-gui-tests
+      - name: Upload validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-pluginval-reports-v${{ steps.project.outputs.version }}
+          path: pluginval-reports/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrapShack-Voice-Engine-v${{ steps.project.outputs.version }}-Windows-x64-preview
+          path: |
+            build/TrapShackVoiceEngine_artefacts/Release/VST3/
+            build/TrapShackVoiceEngine_artefacts/Release/Standalone/
+          if-no-files-found: error

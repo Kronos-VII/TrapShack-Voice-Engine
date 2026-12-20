@@ -1,0 +1,6 @@
+build/
+build-core/
+.vs/
+*.user
+*.exe
+*.vst3

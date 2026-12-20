@@ -1,0 +1,9 @@
+Version 0.3.0, GCC 14, Debug with AddressSanitizer and UndefinedBehaviorSanitizer.
+Internal ctest changing into directory: /workspace/.trapshack-build/sanitizers
+Test project /workspace/.trapshack-build/sanitizers
+    Start 1: tve_core_tests
+1/1 Test #1: tve_core_tests ...................   Passed   27.97 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =  27.97 sec
