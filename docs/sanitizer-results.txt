@@ -1,9 +1,41 @@
-Version 0.3.0, GCC 14, Debug with AddressSanitizer and UndefinedBehaviorSanitizer.
-Internal ctest changing into directory: /workspace/.trapshack-build/sanitizers
-Test project /workspace/.trapshack-build/sanitizers
-    Start 1: tve_core_tests
-1/1 Test #1: tve_core_tests ...................   Passed   27.97 sec
-
-100% tests passed, 0 tests failed out of 1
-
-Total Test time (real) =  27.97 sec
+Version 0.5.0 DSP sources and RNNoise, MSVC 19.44 with AddressSanitizer, Windows x64. UndefinedBehaviorSanitizer was not run for this version.
+PASS reconstruction 44100 Hz, delay 1463 samples, error 0.000
+PASS reconstruction 48000 Hz, delay 1536 samples, error 0.000
+PASS reconstruction 96000 Hz, delay 3172 samples, error 0.000
+PASS reconstruction 192000 Hz, delay 6342 samples, error 0.000
+PASS guided calibration, room -55.000 dBFS, quiet -35.000 dBFS, normal -23.000 dBFS, loud -13.000 dBFS
+PASS stationary noise attenuation 45.808 dB (synthetic white noise, gate off)
+PASS reject invalid calibration
+PASS cancel calibration
+PASS stereo random blocks, limiter and NaN protection; 4.546 seconds wall time for ~32 seconds audio
+PASS latency-aligned internal bypass
+PASS calibration restore across sample rates
+PASS independent compressor, rumble filter, de-esser and gain behavior (synthetic signals)
+PASS stereo impulse preserves distinct channels and exact reported delay
+PASS calibration command order and restore during capture
+PASS stereo noise metering and short clip detection
+PASS contaminated room and clipped loud speech preserve the active profile
+PASS brief room interruption tolerated without learning its spectrum
+PASS Auto EQ differentiates voice spectra and restores its settings
+PASS three manual EQ bands and independent Auto/Manual modes
+PASS soft knee, manual transfer curve, and automatic threshold and ratio
+PASS de-esser before compressor and limiter after gain
+PASS rapid tuning automation, bypass transitions and stereo isolation at 44.1 and 96 kHz
+PASS clean room, isolated click and one clipped sample during guided setup
+PASS shared-room capture extends and resumes without starting over
+PASS busy room fallback retains room settings and finishes voice tuning
+PASS 12 s of typing at three levels is exact digital silence at default and maximum strength
+PASS speech over typing at 44100 Hz: normal -0.153 dB, soft -0.159 dB, digital silence 169.320 ms after the last word
+PASS speech over typing at 48000 Hz: normal -0.135 dB, soft -0.154 dB, digital silence 159.958 ms after the last word
+PASS speech over typing at 96000 Hz: normal -0.128 dB, soft -0.119 dB, digital silence 179.417 ms after the last word
+PASS denoised voice aligned at 16000 Hz, latency 563 samples (35.188 ms)
+PASS denoised voice aligned at 44100 Hz, latency 1463 samples (33.175 ms)
+PASS denoised voice aligned at 48000 Hz, latency 1536 samples (32.000 ms)
+PASS denoised voice aligned at 88200 Hz, latency 2916 samples (33.061 ms)
+PASS denoised voice aligned at 96000 Hz, latency 3172 samples (33.042 ms)
+PASS denoised voice aligned at 192000 Hz, latency 6342 samples (33.031 ms)
+PASS dual mono matches mono, and stereo channels separate when they differ
+PASS Original is bit-exact and Processed returns to digital silence within 500 ms
+PASS no C++ heap allocation while processing, switching modules, calibrating or restoring
+PASS gate needs sustained, audible, voice-band speech and holds through short gaps
+ALL CORE TESTS PASSED

@@ -18,23 +18,41 @@ jobs:
         run: |
           $version = ./TrapShack-Windows.ps1 -Action Version
           "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Configure, build, test
+      - name: Build and validate with the Windows launcher
         shell: pwsh
-        run: ./Build-Windows.ps1
-      - name: Validate VST3 host integration
-        uses: Tracktion/pluginval/validate@37d6a37bc752606c524f7f3febffc73e0945a740 # v2.0.0-beta3
-        with:
-          plugins: build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3
-          pluginval-version: v2.0.0-beta3
-          strictness-level: 5
-          report-dir: pluginval-reports
-          args: --skip-gui-tests
+        run: ./TrapShack-Windows.ps1 -Action Build
+      - name: Test bundle install and update in a temporary directory
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'trapshack-install-test'
+          $common = Join-Path $env:LOCALAPPDATA 'Programs/Common'
+          $bundle = Join-Path $common 'VST3/TrapShack Voice Engine.vst3'
+          $binary = 'Contents/x86_64-win/TrapShack Voice Engine.vst3'
+          $builtModule = Join-Path $PWD "build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3/$binary"
+          $installedModule = Join-Path $bundle $binary
+          $expectedHash = (Get-FileHash -LiteralPath $builtModule).Hash
+
+          ./Install-Preview.ps1
+          if ((Get-FileHash -LiteralPath $installedModule).Hash -ne $expectedHash) {
+            throw 'Installed VST3 differs from the validated build.'
+          }
+          New-Item -ItemType File -Path (Join-Path $bundle 'previous-install.marker') | Out-Null
+          ./Install-Preview.ps1 -Update
+          $backupRoot = Join-Path $common 'TrapShack Voice Engine Backups'
+          $backups = @(Get-ChildItem -LiteralPath $backupRoot -Directory)
+          if ($backups.Count -ne 1 -or
+              -not (Test-Path -LiteralPath (Join-Path $backups[0].FullName 'previous-install.marker')) -or
+              (Test-Path -LiteralPath (Join-Path $bundle 'previous-install.marker')) -or
+              (Get-FileHash -LiteralPath $installedModule).Hash -ne $expectedHash) {
+            throw 'The update did not preserve the previous bundle and install the validated build.'
+          }
       - name: Upload validation reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Windows-pluginval-reports-v${{ steps.project.outputs.version }}
-          path: pluginval-reports/
+          path: build/.launcher/pluginval-*.xml
+          include-hidden-files: true
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:

@@ -34,6 +34,6 @@ public:
     std::atomic<int> hostBlock{0},hostChannels{0};
 private:
     void process(juce::AudioBuffer<float>&,bool);
-    std::array<std::atomic<float>*,20> values{};
+    std::array<std::atomic<float>*,21> values{};
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VoiceProcessor)
 };

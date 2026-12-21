@@ -7,6 +7,28 @@ Set-Location -LiteralPath $PSScriptRoot
 if (-not (Get-Command cmake -ErrorAction SilentlyContinue) -or -not (Get-Command ctest -ErrorAction SilentlyContinue)) { throw "Install CMake and add cmake and ctest to PATH." }
 if (-not $CoreOnly -and -not $JucePath -and -not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Install Git and add it to PATH, or pass -JucePath to a local JUCE 8.0.6 checkout." }
 $dir = if ($CoreOnly) { "build-core" } else { "build" }
+# CMake refuses a cache made in another folder. Keep the old build and start fresh
+# when this project was moved or copied. Nothing is deleted.
+$cache = Join-Path $dir 'CMakeCache.txt'
+if (Test-Path -LiteralPath $cache -PathType Leaf) {
+    $configured = Select-String -LiteralPath $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$' | Select-Object -First 1
+    $here = $PSScriptRoot.TrimEnd('\').Replace('\', '/')
+    if ($configured -and $configured.Matches[0].Groups[1].Value.TrimEnd('/') -ne $here) {
+        $old = "$dir-old-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Move-Item -LiteralPath $dir -Destination $old
+        Write-Host "This project was moved. The previous build folder is kept as $old." -ForegroundColor Yellow
+        # Reuse the pluginval copy. Its checksum is verified again before use.
+        $tools = Join-Path $old '.launcher'
+        if (Test-Path -LiteralPath $tools) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Copy-Item -LiteralPath $tools -Destination (Join-Path $dir '.launcher') -Recurse
+        }
+    }
+}
+# JUCE keeps the old version number in this generated file. Make it rebuild it.
+if (-not $CoreOnly -and (Test-Path -LiteralPath $dir)) {
+    Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter '*_resources.rc' | Remove-Item -Force
+}
 $argsList = @("-S", ".", "-B", $dir, "-G", "Visual Studio 17 2022", "-A", "x64")
 if ($CoreOnly) { $argsList += "-DTVE_CORE_ONLY=ON" }
 else { $argsList += "-DTVE_CORE_ONLY=OFF" }

@@ -1,6 +1,10 @@
 build/
 build-core/
+build-old-*/
+build-core-old-*/
 .vs/
 *.user
 *.exe
 *.vst3
+listening/
+dist/

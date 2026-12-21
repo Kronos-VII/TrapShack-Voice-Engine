@@ -15,7 +15,7 @@ $originPattern = '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/
 $releasePaths = @(
     '.github/workflows', '.gitignore', 'CMakeLists.txt', 'README.md',
     'Build-Windows.ps1', 'Install-Preview.ps1', 'TrapShack-Tools.bat',
-    'TrapShack-Windows.ps1', 'src', 'tests', 'docs'
+    'TrapShack-Windows.ps1', 'src', 'tests', 'docs', 'third_party'
 )
 $bundle = Join-Path $PSScriptRoot 'build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3'
 $tools = Join-Path $PSScriptRoot 'build/.launcher'
@@ -103,7 +103,8 @@ function Build-Plugin {
 }
 
 function Install-Plugin {
-    if (Get-Process -Name 'WaveLink','Wave Link' -ErrorAction SilentlyContinue) {
+    # Wave Link 3 runs as Elgato.WaveLink. Older releases used the other names.
+    if (Get-Process -Name 'Elgato.WaveLink','WaveLink','Wave Link' -ErrorAction SilentlyContinue) {
         throw 'Close Wave Link and any other VST3 hosts, then choose Install the existing build.'
     }
     Write-Host 'An administrator prompt will open to install into Common Files/VST3.'
