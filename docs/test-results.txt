@@ -8,8 +8,8 @@ PASS reconstruction 192000 Hz, delay 6342 samples, error 0.000
 PASS one-step setup, room -66.000 dBFS, voice -26.000 dBFS, gate voice -27.914 dB
 PASS setup rejects typing, survives cancel, and handles a quiet mic
 PASS learned voice recall
-PASS stationary noise attenuation 50.481 dB (synthetic white noise, gate off)
-PASS stereo random blocks, limiter and NaN protection; 0.351 seconds wall time for ~32 seconds audio
+PASS stationary noise attenuation 50.780 dB (synthetic white noise, gate off)
+PASS stereo random blocks, limiter and NaN protection; 0.360 seconds wall time for ~32 seconds audio
 PASS latency-aligned internal bypass
 PASS calibration restore across sample rates
 PASS independent compressor, rumble filter, de-esser and gain behavior (synthetic signals)
@@ -21,6 +21,8 @@ PASS three manual EQ bands and independent Auto/Manual modes
 PASS soft knee, manual transfer curve, and automatic threshold and ratio
 PASS de-esser before compressor and limiter after gain
 PASS rapid tuning automation, bypass transitions and stereo isolation at 44.1 and 96 kHz
+PASS noise removal switches off without a dropout
+PASS a finished setup survives saving and loading
 PASS 12 s of typing at three levels is exact digital silence at default and maximum strength
 PASS speech over typing at 44100 Hz: normal -0.153 dB, soft -0.159 dB, digital silence 169.320 ms after the last word
 PASS speech over typing at 48000 Hz: normal -0.135 dB, soft -0.154 dB, digital silence 159.958 ms after the last word

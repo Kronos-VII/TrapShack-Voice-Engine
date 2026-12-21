@@ -273,7 +273,8 @@ private:
             // state and keep the current sound until its output is valid.
             if(!initialize){cleanup.reset();warmup=delay+static_cast<int>(0.04*sr);}
         }
-        cleaning=clean48;
+        // Once it is switched off, keep it running until the original mic has faded in.
+        cleaning=clean48||(cleaning&&original!=1.f);
         if(!cleaning)warmup=0;
         cleanup.setGate(gateConfig(gateAmount,p.gateThresholdTrimDb));
         // From half strength up, a closed gate is digital silence.
@@ -321,7 +322,7 @@ private:
             }
             // Cleaned and original audio share the same delay.
             if(cleaning)cleanup.process(raw,clean);
-            const float originalGoal=cleaning&&warmup==0?originalTarget:1.f;
+            const float originalGoal=clean48&&warmup==0?originalTarget:1.f;
             if(original!=originalGoal){
                 original+=originalSmoothing*(originalGoal-original);
                 if(std::abs(original-originalGoal)<1.e-5f)original=originalGoal;

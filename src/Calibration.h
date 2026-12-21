@@ -116,7 +116,9 @@ private:
         // The gaps between words are the room. With too few, keep the last one.
         const int floor = percentile(roomLevels, 0.25f);
         const bool heardRoom = roomFrames >= 15 && floor <= level - 6;
-        result.floorDb = std::clamp(heardRoom ? static_cast<float>(floor) : previousFloorDb, -90.f, -30.f);
+        // A room level close to the voice would be refused when the preset loads.
+        result.floorDb = std::clamp(heardRoom ? static_cast<float>(floor)
+                                              : std::min(previousFloorDb, result.voiceDb - 6.f), -90.f, -30.f);
         cleanRoomProfile = heardRoom && floor <= level - 15;
         result.quietDb = std::clamp(result.voiceDb - typicalSoftDrop,
                                     std::min(result.voiceDb, std::max(-69.f, result.floorDb + 6.f)), result.voiceDb);

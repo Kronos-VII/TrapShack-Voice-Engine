@@ -390,6 +390,42 @@ int main(){
         std::cout<<"PASS rapid tuning automation, bypass transitions and stereo isolation at 44.1 and 96 kHz\n";
     }
     {
+        // Switching noise removal off while talking crossfades to the original mic.
+        for(int rate:{48000,96000}){
+            const auto phrase=voice(rate,2.5,.06f);
+            const auto render=[&](bool turnOff,std::size_t at){
+                const auto e=std::make_unique<Engine>();e->prepare(rate,1);
+                auto x=phrase;Settings s=neutral();s.denoise=true;s.noiseAmount=1.f;
+                for(std::size_t p=0;p<x.size();){
+                    if(turnOff&&p>=at)s.denoise=false;
+                    const int n=static_cast<int>(std::min<std::size_t>(128,x.size()-p));float* ptr[]={x.data()+p};
+                    e->process(ptr,1,n,s);p+=static_cast<std::size_t>(n);
+                }
+                return x;
+            };
+            const auto steady=render(false,0);
+            for(std::size_t block:{600,637,681,713}){
+                const auto at=block*128*static_cast<std::size_t>(rate/48000);
+                const auto off=render(true,at);
+                float jump=0;for(std::size_t i=at;i<at+8;++i)jump=std::max(jump,std::abs(off[i]-steady[i]));
+                require(jump<.004f,"noise removal switches off without a jump");
+            }
+        }
+        std::cout<<"PASS noise removal switches off without a dropout\n";
+    }
+    {
+        // Setup without a pause keeps the last room level. The result must still load from a preset.
+        for(float level:{.0018f,.003f,.006f,.05f}){
+            const auto e=std::make_unique<Engine>();e->prepare(48000,1);
+            auto x=voice(48000,12,level);e->startCalibration();run(*e,x,Settings{});
+            if(e->meter.stage.load()!=Stage::complete)continue;
+            const auto c=e->calibration();e->restore(c);const auto r=e->calibration();
+            require(c.guided()&&r.guided()&&r.quietDb==c.quietDb&&r.loudDb==c.loudDb&&r.floorDb==c.floorDb&&r.eqMeasured==c.eqMeasured,
+                "a finished setup survives saving and loading");
+        }
+        std::cout<<"PASS a finished setup survives saving and loading\n";
+    }
+    {
         // The reported failure: silent typing must be digital silence, not just quiet.
         for(float strength:{.75f,1.f})for(float peak:{.015f,.06f,.25f}){
             constexpr int rate=48000;
