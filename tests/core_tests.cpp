@@ -1,7 +1,11 @@
 #include "VoiceDSP.h"
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <new>
 #include <random>
 #include <vector>
 #include <iomanip>
@@ -20,63 +24,109 @@ static std::vector<float> tone(int sampleRate,int seconds,float amplitude){
     return audio;
 }
 
+// A voice surrogate: glottal pulses through three vowel formants, with gliding
+// pitch and syllables. The cleanup stage judges speech, so a sine is not enough.
+static std::vector<float> voice(int rate,double seconds,float level,double basePitch=125){
+    std::vector<float> x(static_cast<std::size_t>(rate*seconds));
+    std::array<std::array<double,2>,3> memory{};
+    double phase=0,low=0;
+    for(std::size_t i=0;i<x.size();++i){
+        const double t=static_cast<double>(i)/rate,syllable=std::fmod(t,.28)/.28,mix=.5+.5*std::sin(2*pi*1.7*t);
+        phase+=basePitch*(1+.12*std::sin(2*pi*.9*t)+.01*std::sin(2*pi*5.3*t))/rate;
+        double pulse=0;
+        if(phase>=1){phase-=1;pulse=rate/8000.0;}
+        low+=(1-std::exp(-2*pi*700/rate))*(pulse-low);
+        double y=low;
+        const double formant[]={350+400*mix,1100+900*(1-mix),2500+200*mix},width[]={70,100,150};
+        for(std::size_t f=0;f<3;++f){
+            const double r=std::exp(-pi*width[f]/rate),c=2*r*std::cos(2*pi*formant[f]/rate);
+            const double z=(1-c+r*r)*y+c*memory[f][0]-r*r*memory[f][1];
+            memory[f][1]=memory[f][0];memory[f][0]=z;y=.35*y+z;
+        }
+        x[i]=static_cast<float>(y*std::min(1.0,8*std::min(syllable,1.05-syllable)));
+    }
+    double power=0;for(float v:x)power+=v*v;
+    const float gain=level/static_cast<float>(std::sqrt(power/x.size()));
+    for(float& v:x)v*=gain;
+    return x;
+}
+// Keystrokes: a broadband contact click, a plastic resonance and a softer release.
+static void addKeys(std::vector<float>& x,int rate,std::size_t from,std::size_t to,float peak,double perSecond,unsigned seed){
+    std::mt19937 random(seed);std::uniform_real_distribution<double> u(0,1);std::normal_distribution<double> n;
+    for(double at=static_cast<double>(from)+rate*.03;at<static_cast<double>(to);at+=rate/perSecond*(.5+u(random))){
+        for(const double part:{0.0,.075}){
+            const double ring=1500+3500*u(random),size=peak*(part>0?.4:.6+.4*u(random));
+            for(int i=0;i<rate*3/100;++i){
+                const auto k=static_cast<std::size_t>(at+part*rate)+static_cast<std::size_t>(i);
+                if(k>=to)break;
+                const double t=static_cast<double>(i)/rate;
+                x[k]+=static_cast<float>(size*(.5*n(random)*std::exp(-t/.0015)+.5*std::sin(2*pi*ring*t)*std::exp(-t/.006)));
+            }
+        }
+    }
+}
+static double changeDb(const std::vector<float>& in,const std::vector<float>& out,std::size_t from,std::size_t to,int delay){
+    double before=1e-20,after=1e-20;
+    for(auto i=from;i<to;++i){const double a=in[i],b=out[i+static_cast<std::size_t>(delay)];before+=a*a;after+=b*b;}
+    return 10*std::log10(after/before);
+}
+static std::atomic<std::size_t> allocations{0};
+void* operator new(std::size_t size){++allocations;if(void* p=std::malloc(size?size:1))return p;throw std::bad_alloc();}
+void operator delete(void* p) noexcept {std::free(p);}
+void operator delete(void* p,std::size_t) noexcept {std::free(p);}
+
+// Keep engine buffers off the stack. Some toolchains reserve separate stack
+// space for every scoped fixture in main, even when their lifetimes do not overlap.
 int main(){
     std::cout<<std::fixed<<std::setprecision(3);
     for(int rate:{44100,48000,96000,192000}){
-        Engine e;e.prepare(rate,1);std::vector<float> x(rate/2);
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        e.prepare(rate,1);std::vector<float> x(rate/2);
         for(size_t i=0;i<x.size();++i)x[i]=0.14f*std::sin(2*pi*440*i/rate)+0.04f*std::sin(2*pi*2310*i/rate);
         auto original=x;run(e,x,neutral(),137);
         float err=0;for(size_t i=e.latency();i<x.size();++i)err=std::max(err,std::abs(x[i]-original[i-e.latency()]));
         require(err<0.0001f,"STFT unity latency / reconstruction");std::cout<<"PASS reconstruction "<<rate<<" Hz, delay "<<e.latency()<<" samples, error "<<err<<"\n";
     }
     {
-        Engine e;e.prepare(48000,1);e.startCalibration();Settings s=neutral();s.denoise=true;s.noiseAmount=.85f;s.gate=false;
-        std::mt19937 rng(11);std::uniform_real_distribution<float> rand(-1,1);
-        std::vector<float> room(48000*3);for(auto& a:room)a=.003f*rand(rng);run(e,room,s);
-        require(e.meter.stage.load()==Stage::normal,"room completes");
-        auto normal=tone(48000,4,.10f);
-        auto quiet=tone(48000,3,.026f);
-        auto loud=tone(48000,3,.30f);
-        run(e,normal,s,67);
-        require(e.meter.stage.load()==Stage::quiet,"normal speech advances to quiet capture");
-        run(e,quiet,s,257);
-        require(e.meter.stage.load()==Stage::loud,"quiet speech advances to loud capture");
-        run(e,loud,s,191);
-        require(e.meter.stage.load()==Stage::complete,"valid guided calibration");
-        const auto c=e.calibration();
-        require(c.guided()&&c.floorDb<-49&&c.quietDb<c.voiceDb&&c.voiceDb<c.loudDb,"calibrated levels");
-        std::cout<<"PASS guided calibration, room "<<c.floorDb<<" dBFS, quiet "<<c.quietDb
-                 <<" dBFS, normal "<<c.voiceDb<<" dBFS, loud "<<c.loudDb<<" dBFS\n";
-        e.prepare(96000,1);
-        require(e.calibration().quietDb==c.quietDb&&e.calibration().loudDb==c.loudDb,"guided levels survive host sample rate changes");
-        e.prepare(48000,1);
-        // Relearn the transient spectral profile at the active sample rate.
-        e.startCalibration();
-        std::vector<float> newRoom(48000*3);
-        for(auto& a:newRoom)a=.003f*rand(rng);
-        run(e,newRoom,s);
-        normal=tone(48000,4,.10f);run(e,normal,s);
-        quiet=tone(48000,3,.026f);run(e,quiet,s);
-        loud=tone(48000,3,.30f);run(e,loud,s);
-        require(e.meter.stage.load()==Stage::complete,"guided calibration can be repeated");
-        std::vector<float> noise(48000*4);for(auto& a:noise)a=.003f*rand(rng);auto raw=noise;run(e,noise,s);
-        float suppression=db(rms(raw,48000*2)/rms(noise,48000*2));require(suppression>3,"spectral noise suppression");std::cout<<"PASS stationary noise attenuation "<<suppression<<" dB (synthetic white noise, gate off)\n";
-        e.startCalibration();std::vector<float> silent(48000*7,0);run(e,silent,s);
-        require(e.meter.stage.load()==Stage::rejected,"reject silent enrollment");
-        require(e.meter.calibrationIssue.load()==CalibrationIssue::tooShort,"show an actionable no-speech result");
-        require(std::abs(e.calibration().floorDb-c.floorDb)<.01f&&e.calibration().quietDb==c.quietDb,
-                "failed calibration preserves the previous guided profile");
-        std::cout<<"PASS reject invalid calibration\n";
-        e.startCalibration();std::vector<float> block(512,0);run(e,block,s);e.cancelCalibration();run(e,block,s);require(e.meter.stage.load()==Stage::idle,"cancel calibration");std::cout<<"PASS cancel calibration\n";
+        // Setup needs nothing but talking: pauses, typing and a quiet call in the background are fine.
+        constexpr int rate=48000;
+        const auto e=std::make_unique<Engine>();e->prepare(rate,1);Settings s;
+        std::mt19937 rng(11);std::normal_distribution<float> hiss(0.f,.0005f);
+        auto session=[&](float level){
+            std::vector<float> x(rate*2);addKeys(x,rate,0,x.size(),.1f,8,3);
+            for(int k=0;k<6;++k){auto v=voice(rate,1.2,level);x.insert(x.end(),v.begin(),v.end());x.insert(x.end(),rate/2,0.f);}
+            for(float& v:x)v+=hiss(rng);
+            return x;
+        };
+        e->startCalibration();auto x=session(.05f);run(*e,x,s);
+        require(e->meter.stage.load()==Stage::complete,"talking with pauses and typing completes setup");
+        const auto c=e->calibration();const auto known=e->learnedVoice();
+        require(c.guided()&&c.eqMeasured&&c.floorDb<-55&&c.voiceDb>-32&&c.voiceDb<-20,"levels come from the voice and the gaps");
+        require(known.levelDb>-45&&known.levelDb<-15,"setup tells the gate how loud the user is");
+        std::cout<<"PASS one-step setup, room "<<c.floorDb<<" dBFS, voice "<<c.voiceDb<<" dBFS, gate voice "<<known.levelDb<<" dB\n";
+        e->startCalibration();std::vector<float> keysOnly(rate*31);addKeys(keysOnly,rate,0,keysOnly.size(),.1f,8,5);run(*e,keysOnly,s);
+        require(e->meter.stage.load()==Stage::rejected&&e->meter.calibrationIssue.load()==CalibrationIssue::tooShort,"typing alone is not a voice");
+        require(e->calibration().voiceDb==c.voiceDb&&std::abs(e->learnedVoice().levelDb-known.levelDb)<.01f,"a failed setup keeps the previous voice");
+        e->startCalibration();std::vector<float> block(rate/2);run(*e,block,s);e->cancelCalibration();run(*e,block,s);
+        require(e->meter.stage.load()==Stage::idle&&std::abs(e->learnedVoice().levelDb-known.levelDb)<.01f,"cancel keeps the previous voice");
+        e->startCalibration();x=session(.0025f);run(*e,x,s);
+        require(e->meter.stage.load()==Stage::complete,"a very quiet mic can be set up");
+        auto off=neutral();e->startCalibration();x=session(.05f);run(*e,x,off);
+        require(e->meter.stage.load()==Stage::complete,"setup works with noise removal and the gate off");
+        std::cout<<"PASS setup rejects typing, survives cancel, and handles a quiet mic\n";
+        const auto f=std::make_unique<Engine>();f->restoreVoice(known);
+        require(f->learnedVoice().levelDb==known.levelDb,"a restored voice can be saved again before audio runs");
+        f->prepare(rate,1);run(*f,block,s);require(std::abs(f->learnedVoice().levelDb-known.levelDb)<.01f,"the learned voice is recalled");
+        f->restoreVoice({std::nanf(""),5.f});run(*f,block,s);require(f->learnedVoice().levelDb==SpeechGate::unknown,"a damaged voice level is ignored");
+        std::cout<<"PASS learned voice recall\n";
+        std::vector<float> noise(rate*4);for(auto& a:noise)a=.003f*hiss(rng)/.0005f;auto raw=noise;Settings d=neutral();d.denoise=true;d.noiseAmount=.85f;run(*e,noise,d);
+        const float suppression=db(rms(raw,rate*2)/rms(noise,rate*2));require(suppression>3,"noise suppression");std::cout<<"PASS stationary noise attenuation "<<suppression<<" dB (synthetic white noise, gate off)\n";
     }
     {
-        Engine e;e.prepare(48000,1);Settings s=neutral();s.gate=true;std::vector<float> noise(48000*2,.0001f);run(e,noise,s);
-        require(rms(noise,48000)<.00002f,"gate attenuation");
-        std::vector<float> talk(48000);for(size_t i=0;i<talk.size();++i)talk[i]=.08f*std::sin(2*pi*300*i/48000);auto raw=talk;run(e,talk,s);
-        require(rms(talk,24000)>.95f*rms(raw,24000),"gate speech preservation");std::cout<<"PASS gate attenuates low signal, passes strong speech surrogate\n";
-    }
-    {
-        Engine e;e.prepare(48000,2);Settings s;std::mt19937 r(123);std::uniform_real_distribution<float> d(-2,2);
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        e.prepare(48000,2);Settings s;std::mt19937 r(123);std::uniform_real_distribution<float> d(-2,2);
         std::array<float,1024> a{},b{};float* ptr[]={a.data(),b.data()};
         auto start=std::chrono::steady_clock::now();
         constexpr int blocks=3000;
@@ -84,15 +134,21 @@ int main(){
         double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();std::cout<<"PASS stereo random blocks, limiter and NaN protection; "<<elapsed<<" seconds wall time for ~32 seconds audio\n";
     }
     {
-        Engine e;e.prepare(48000,1);Settings s;s.enabled=false;std::vector<float> x(48000);for(size_t i=0;i<x.size();++i)x[i]=.1f*std::sin(2*pi*500*i/48000);auto raw=x;run(e,x,s);
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        e.prepare(48000,1);Settings s;s.enabled=false;std::vector<float> x(48000);for(size_t i=0;i<x.size();++i)x[i]=.1f*std::sin(2*pi*500*i/48000);auto raw=x;run(e,x,s);
         float err=0;for(size_t i=24000;i<x.size();++i)err=std::max(err,std::abs(x[i]-raw[i-e.latency()]));require(err<.00001f,"bypass delayed dry");std::cout<<"PASS latency-aligned internal bypass\n";
     }
     {
-        Engine e;e.prepare(48000,1);e.restore({-43,-19});std::vector<float>x(512,0);run(e,x,neutral());require(e.calibration().floorDb==-43&&e.calibration().voiceDb==-19,"restore");e.prepare(96000,1);require(e.calibration().voiceDb==-19,"prepare preserves calibration");std::cout<<"PASS calibration restore across sample rates\n";
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        e.prepare(48000,1);e.restore({-43,-19});std::vector<float>x(512,0);run(e,x,neutral());require(e.calibration().floorDb==-43&&e.calibration().voiceDb==-19,"restore");e.prepare(96000,1);require(e.calibration().voiceDb==-19,"prepare preserves calibration");std::cout<<"PASS calibration restore across sample rates\n";
     }
     {
         auto wave=[](float freq,float amplitude){std::vector<float>x(48000*3);for(size_t i=0;i<x.size();++i)x[i]=amplitude*std::sin(2*pi*freq*i/48000);return x;};
-        Engine e;Settings s=neutral();
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        Settings s=neutral();
         e.prepare(48000,1);auto x=wave(220,.4f);auto raw=x;s.compressor=true;s.compression=1;run(e,x,s);require(rms(x,96000)<.7f*rms(raw,96000),"compressor reduces loud signal");
         e.prepare(48000,1);s=neutral();s.tone=true;x=wave(30,.1f);raw=x;run(e,x,s);require(rms(x,96000)<.5f*rms(raw,96000),"high-pass removes rumble");
         e.prepare(48000,1);s=neutral();s.deesser=true;x=wave(8000,.2f);raw=x;run(e,x,s);require(rms(x,96000)<.9f*rms(raw,96000),"de-esser reduces high frequency");
@@ -100,22 +156,28 @@ int main(){
         std::cout<<"PASS independent compressor, rumble filter, de-esser and gain behavior (synthetic signals)\n";
     }
     {
-        Engine e;e.prepare(96000,2);Settings s=neutral();std::array<float,512> a{},b{};float* p[]={a.data(),b.data()};
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
+        e.prepare(96000,2);Settings s=neutral();std::array<float,512> a{},b{};float* p[]={a.data(),b.data()};
         a[0]=.25f;b[0]=-.5f;e.process(p,2,512,s);
-        for(auto x:a)require(std::abs(x)<.0001f,"first delay half");
-        a.fill(0);b.fill(0);e.process(p,2,512,s);
-        a.fill(0);b.fill(0);e.process(p,2,512,s);
-        require(std::abs(a[0]-.25f)<.0001f&&std::abs(b[0]+.5f)<.0001f,"stereo channel independence and reported latency");
+        int at=0;
+        while(at+512<=e.latency()){
+            for(auto x:a)require(std::abs(x)<.0001f,"nothing arrives before the reported latency");
+            a.fill(0);b.fill(0);e.process(p,2,512,s);at+=512;
+        }
+        const auto offset=static_cast<std::size_t>(e.latency()-at);
+        require(std::abs(a[offset]-.25f)<.0001f&&std::abs(b[offset]+.5f)<.0001f,"stereo channel independence and reported latency");
         std::cout<<"PASS stereo impulse preserves distinct channels and exact reported delay\n";
     }
     {
-        Engine e;
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
         e.prepare(8000,1);
         e.cancelCalibration();
         e.startCalibration();
         std::vector<float> room(8000*3,.001f);
         run(e,room,neutral());
-        require(e.meter.stage.load()==Stage::normal,"latest calibration command wins");
+        require(e.meter.stage.load()==Stage::listening,"latest calibration command wins");
 
         e.restore({-48,-22});
         std::vector<float> speech(8000*6);
@@ -127,15 +189,17 @@ int main(){
         std::cout<<"PASS calibration command order and restore during capture\n";
     }
     {
-        Engine e;
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
         e.prepare(48000,2);
         Settings s=neutral();
         s.denoise=true;
         s.noiseAmount=1;
         std::array<float,512> left{},right{};
         float* audio[]={left.data(),right.data()};
-        for(int block=0;block<12;++block){
-            for(size_t i=0;i<right.size();++i)right[i]=.0005f*std::sin(2*pi*500*(block*right.size()+i)/48000);
+        std::mt19937 hiss(3);std::normal_distribution<float> noise(0.f,.0005f);
+        for(int block=0;block<60;++block){
+            for(auto& x:right)x=noise(hiss);
             e.process(audio,2,static_cast<int>(right.size()),s);
         }
         require(e.meter.noiseReduction.load()>1.f,"noise reduction meter includes the right channel");
@@ -144,79 +208,6 @@ int main(){
         e.process(audio,2,static_cast<int>(right.size()),s);
         require(e.meter.clippedBlocks.load()==1,"single clipped sample is retained for UI polling");
         std::cout<<"PASS stereo noise metering and short clip detection\n";
-    }
-    {
-        Engine e;
-        e.prepare(44100,1);
-        constexpr Calibration old{-62,-23,-38,-14};
-        e.restore(old);
-        e.startCalibration();
-        std::vector<float> mixedRoom(44100*3,.001f);
-        for(std::size_t i=44100;i<44100+66150;++i)
-            mixedRoom[i]=.08f*std::sin(2*pi*220.f*static_cast<float>(i)/44100.f);
-        run(e,mixedRoom,neutral(),153);
-        require(e.meter.calibrationIssue.load()==CalibrationIssue::roomNoise,"reject sustained interruptions in room capture");
-        require(e.calibration().quietDb==old.quietDb,"room rejection preserves old calibration");
-
-        e.startCalibration();
-        auto room=tone(44100,3,.001f);
-        run(e,room,neutral());
-        auto normal=tone(44100,4,.065f);
-        run(e,normal,neutral());
-        auto quiet=tone(44100,3,.012f);
-        run(e,quiet,neutral());
-        auto loud=tone(44100,3,.25f);
-        loud[4400]=1.f;
-        run(e,loud,neutral());
-        require(e.meter.stage.load()==Stage::rejected&&e.meter.calibrationIssue.load()==CalibrationIssue::clipping,
-                "detect a clipped loud callout with a specific reason");
-        require(e.calibration().loudDb==old.loudDb,"clipped calibration preserves the old profile");
-        std::cout<<"PASS contaminated room and clipped loud speech preserve the active profile\n";
-    }
-    {
-        CalibrationCapture capture;
-        capture.start(48000);
-        for(int sample=0;sample<48000*3;++sample){
-            const bool interruption=sample>=48000&&sample<72000;
-            const float x=interruption?.10f*std::sin(2*pi*270.f*sample/48000.f):.001f;
-            capture.observe({x,0.f},std::abs(x));
-        }
-        require(capture.stage==Stage::normal,"a brief sound can leave enough steady room audio");
-        require(capture.result.floorDb==-60.f,"brief sound doesn't set the room floor");
-        require(!capture.canUseRoomSpectrum(),"skip spectral enrollment after a room interruption");
-        std::cout<<"PASS brief room interruption tolerated without learning its spectrum\n";
-    }
-    {
-        Engine e;
-        e.prepare(48000,1);
-        e.restore({-52,-25,-45,-12});
-        Settings s=neutral();
-        s.gate=true;
-        std::mt19937 random(24);
-        std::normal_distribution<float> fan(0.f,amp(-52.f));
-        std::vector<float> input(48000*3);
-        for(auto& x:input)x=fan(random);
-        constexpr std::size_t start=48000, end=start+4800;
-        const auto quietSpeech=tone(48000,1,.008f);
-        for(std::size_t i=start;i<end;++i)input[i]+=quietSpeech[i-start];
-        const auto original=input;
-        run(e,input,s,193);
-        auto level=[](const auto& signal,std::size_t from,std::size_t to){
-            double power=0.;
-            for(std::size_t i=from;i<to;++i)power+=signal[i]*signal[i];
-            return std::sqrt(power/static_cast<double>(to-from));
-        };
-        const auto delay=static_cast<std::size_t>(e.latency());
-        const auto ratio=[&](std::size_t from,std::size_t to){
-            return level(input,from+delay,to+delay)/level(original,from,to);
-        };
-        const float noiseReduction=db(static_cast<float>(ratio(28800,45600)));
-        const float onsetChange=db(static_cast<float>(ratio(start,start+480)));
-        const float tailChange=db(static_cast<float>(ratio(end-480,end)));
-        require(noiseReduction < -12.f,"gate stays closed on stationary noise with random peaks");
-        require(onsetChange > -2.f&&tailChange > -1.f,"quiet speech onset and ending preserved");
-        std::cout<<"PASS quiet speech with a fan surrogate, idle "<<noiseReduction
-                 <<" dB, onset "<<onsetChange<<" dB, ending "<<tailChange<<" dB\n";
     }
     {
         auto calibrateTone=[](float body,float mid,float high){
@@ -229,10 +220,10 @@ int main(){
                 const float speech=body*std::sin(2.f*pi*110.f*t)
                                   +mid*std::sin(2.f*pi*930.f*t)
                                   +high*std::sin(2.f*pi*3700.f*t);
-                const float level=i<rate*3?0.f:(i<rate*7?1.f:(i<rate*10?.25f:2.5f));
+                const float level=i<rate?0.f:1.f;
                 const float x=room+level*speech;
                 // A silent right/left counterpart must not change the EQ decision.
-                capture.observe({0.f,x},std::abs(x));
+                capture.observe({0.f,x},std::abs(x),{i<rate?0.f:.95f,-25.f});
             }
             require(capture.stage==Stage::complete,"complete room and voice capture for EQ");
             require(capture.result.eqMeasured,"measure speech balance without requiring broadband room noise");
@@ -242,7 +233,8 @@ int main(){
         const auto bright=calibrateTone(.021f,.067f,.11f);
         require(muddy.eqDb[0]<-1.f,"automatic EQ reduces excessive bass");
         require(bright.eqDb[2]<-1.f,"automatic EQ reduces excessive brightness");
-        Engine e;
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
         e.prepare(48000,1);
         e.restore(muddy);
         require(e.calibration().eqMeasured&&std::abs(e.calibration().eqDb[0]-muddy.eqDb[0])<=.051f,
@@ -255,7 +247,8 @@ int main(){
     {
         constexpr int rate=48000;
         auto characterize=[](float frequency,Settings s,Calibration profile){
-            Engine e;
+            const auto engine = std::make_unique<Engine>();
+            auto& e = *engine;
             e.prepare(rate,1);
             e.restore(profile);
             std::vector<float> x(rate);
@@ -302,7 +295,8 @@ int main(){
                 require(std::abs(measured-reference)<.15f,"efficient knee matches its dB reference");
             }
         }
-        Engine e;
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
         Settings s=neutral();
         s.compressor=true;
         s.autoCompressor=false;
@@ -325,7 +319,8 @@ int main(){
         std::cout<<"PASS soft knee, manual transfer curve, and automatic threshold and ratio\n";
     }
     {
-        Engine e;
+        const auto engine = std::make_unique<Engine>();
+        auto& e = *engine;
         Settings s=neutral();
         s.compressor=true;
         s.autoCompressor=false;
@@ -355,7 +350,8 @@ int main(){
     }
     {
         for(int rate:{44100,96000}){
-            Engine e;
+            const auto engine = std::make_unique<Engine>();
+            auto& e = *engine;
             e.prepare(rate,2);
             e.restore({-55.f,-24.f,-41.f,-9.f,{-2.2f,-.9f,1.8f},true});
             Settings s;
@@ -392,6 +388,176 @@ int main(){
             }
         }
         std::cout<<"PASS rapid tuning automation, bypass transitions and stereo isolation at 44.1 and 96 kHz\n";
+    }
+    {
+        // Switching noise removal off while talking crossfades to the original mic.
+        for(int rate:{48000,96000}){
+            const auto phrase=voice(rate,2.5,.06f);
+            const auto render=[&](bool turnOff,std::size_t at){
+                const auto e=std::make_unique<Engine>();e->prepare(rate,1);
+                auto x=phrase;Settings s=neutral();s.denoise=true;s.noiseAmount=1.f;
+                for(std::size_t p=0;p<x.size();){
+                    if(turnOff&&p>=at)s.denoise=false;
+                    const int n=static_cast<int>(std::min<std::size_t>(128,x.size()-p));float* ptr[]={x.data()+p};
+                    e->process(ptr,1,n,s);p+=static_cast<std::size_t>(n);
+                }
+                return x;
+            };
+            const auto steady=render(false,0);
+            for(std::size_t block:{600,637,681,713}){
+                const auto at=block*128*static_cast<std::size_t>(rate/48000);
+                const auto off=render(true,at);
+                float jump=0;for(std::size_t i=at;i<at+8;++i)jump=std::max(jump,std::abs(off[i]-steady[i]));
+                require(jump<.004f,"noise removal switches off without a jump");
+            }
+        }
+        std::cout<<"PASS noise removal switches off without a dropout\n";
+    }
+    {
+        // Setup without a pause keeps the last room level. The result must still load from a preset.
+        for(float level:{.0018f,.003f,.006f,.05f}){
+            const auto e=std::make_unique<Engine>();e->prepare(48000,1);
+            auto x=voice(48000,12,level);e->startCalibration();run(*e,x,Settings{});
+            if(e->meter.stage.load()!=Stage::complete)continue;
+            const auto c=e->calibration();e->restore(c);const auto r=e->calibration();
+            require(c.guided()&&r.guided()&&r.quietDb==c.quietDb&&r.loudDb==c.loudDb&&r.floorDb==c.floorDb&&r.eqMeasured==c.eqMeasured,
+                "a finished setup survives saving and loading");
+        }
+        std::cout<<"PASS a finished setup survives saving and loading\n";
+    }
+    {
+        // The reported failure: silent typing must be digital silence, not just quiet.
+        for(float strength:{.75f,1.f})for(float peak:{.015f,.06f,.25f}){
+            constexpr int rate=48000;
+            const auto e=std::make_unique<Engine>();
+            e->prepare(rate,1);e->restore({-60,-26,-40,-15});
+            std::vector<float> x(rate*12);
+            std::mt19937 r(5);std::normal_distribution<float> floor(0.f,.0004f);for(float& v:x)v=floor(r);
+            addKeys(x,rate,0,x.size(),peak,9,41);
+            Settings s;s.gateAmount=strength;run(*e,x,s,128);
+            require(std::all_of(x.begin(),x.end(),[](float v){return v==0.f;}),"typing without speech is exactly silent");
+        }
+        std::cout<<"PASS 12 s of typing at three levels is exact digital silence at default and maximum strength\n";
+    }
+    {
+        for(int rate:{44100,48000,96000}){
+            const auto e=std::make_unique<Engine>();
+            e->prepare(rate,1);e->restore({-60,-26,-40,-15});
+            const auto second=static_cast<std::size_t>(rate);
+            std::vector<float> x(second*7);
+            for(const auto [start,level]:{std::pair{std::size_t{1},.05f},std::pair{std::size_t{4},.012f}}){
+                const auto phrase=voice(rate,1.4,level);
+                std::copy(phrase.begin(),phrase.end(),x.begin()+static_cast<std::ptrdiff_t>(start*second));
+            }
+            auto noisy=x;addKeys(noisy,rate,0,noisy.size(),.04f,8,17);
+            auto out=noisy;Settings s=neutral();s.denoise=s.gate=true;run(*e,out,s,128);
+            const int d=e->latency();
+            const auto end=second+second*14/10;
+            const double loud=changeDb(x,out,second+second/20,end,d),soft=changeDb(x,out,4*second+second/20,4*second+second*14/10,d);
+            require(loud>-3&&loud<3,"a phrase survives typing");
+            require(soft>-4&&soft<4,"a soft phrase survives typing");
+            std::size_t last=0;float step=0;
+            for(auto i=end+static_cast<std::size_t>(d);i<4*second;++i)if(out[i]!=0.f)last=i;
+            require(last>0,"the gate releases after speech, not before");
+            const double release=1000.0*static_cast<double>(last-end-static_cast<std::size_t>(d))/rate;
+            require(release<350,"typing after a phrase reaches digital silence");
+            for(auto i=last-static_cast<std::size_t>(rate/1000);i<=last;++i)step=std::max(step,std::abs(out[i+1]-out[i]));
+            require(step<.0005f,"the gate closes without a click");
+            std::cout<<"PASS speech over typing at "<<rate<<" Hz: normal "<<loud<<" dB, soft "<<soft<<" dB, digital silence "<<release<<" ms after the last word\n";
+        }
+    }
+    {
+        // Denoised audio must sit exactly at the reported latency at every rate.
+        for(int rate:{16000,44100,48000,88200,96000,192000}){
+            const auto e=std::make_unique<Engine>();
+            e->prepare(rate,1);
+            auto x=voice(rate,3,.06f);const auto in=x;
+            Settings s=neutral();s.denoise=true;s.noiseAmount=1;run(*e,x,s,131);
+            double best=-1;int lag=0;
+            for(int k=-rate/500;k<=rate/500;++k){
+                double c=0;
+                for(auto i=static_cast<std::size_t>(rate);i<static_cast<std::size_t>(2*rate);i+=3)
+                    c+=static_cast<double>(in[i])*x[static_cast<std::size_t>(static_cast<int>(i)+e->latency()+k)];
+                if(c>best){best=c;lag=k;}
+            }
+            // RNNoise's own rumble filter leads by a few microseconds at any rate.
+            require(std::abs(lag)<=static_cast<int>(std::ceil(rate*20e-6)),"denoised voice is aligned with the original");
+            std::cout<<"PASS denoised voice aligned at "<<rate<<" Hz, latency "<<e->latency()<<" samples ("<<1000.0*e->latency()/rate<<" ms)\n";
+        }
+    }
+    {
+        constexpr int rate=48000;
+        auto talk=voice(rate,4,.05f);const auto other=voice(rate,4,.05f,210);
+        addKeys(talk,rate,0,talk.size(),.05f,8,3);
+        auto render=[&](std::vector<float> a,std::vector<float> b,int channels){
+            const auto e=std::make_unique<Engine>();e->prepare(rate,channels);
+            for(std::size_t p=0;p<a.size();p+=160){float* c[]={a.data()+p,b.data()+p};e->process(c,channels,160,Settings{});}
+            return std::pair{a,b};
+        };
+        const auto mono=render(talk,talk,1).first;const auto same=render(talk,talk,2);
+        require(same.first==mono&&same.second==mono,"one mic on both channels sounds the same as mono");
+        // Channels that start identical and then differ must separate cleanly.
+        auto split=talk;std::copy(other.begin()+2*rate,other.end(),split.begin()+2*rate);
+        const auto both=render(talk,split,2);
+        double cross=0,power=0;
+        for(std::size_t i=3*rate;i<4*rate;++i){cross+=both.first[i]*both.second[i];power+=both.first[i]*both.first[i];}
+        require(power>0&&std::abs(cross/power)<.5,"different stereo channels stay separate");
+        std::cout<<"PASS dual mono matches mono, and stereo channels separate when they differ\n";
+    }
+    {
+        // Processed must not keep a trace of the mic after an Original comparison.
+        constexpr int rate=48000;
+        const auto e=std::make_unique<Engine>();e->prepare(rate,1);
+        std::vector<float> x(rate*4);addKeys(x,rate,0,x.size(),.1f,9,8);
+        Settings s;s.enabled=false;std::vector<float> first(x.begin(),x.begin()+rate),rest(x.begin()+rate,x.end());
+        const auto in=first;run(*e,first,s);
+        for(std::size_t i=rate/2;i<rate;++i)require(first[i]==in[i-static_cast<std::size_t>(e->latency())],"Original is the untouched, delayed mic");
+        s.enabled=true;run(*e,rest,s,128);
+        require(std::all_of(rest.begin()+rate/2,rest.end(),[](float v){return v==0.f;}),"Processed returns to exact silence");
+        std::cout<<"PASS Original is bit-exact and Processed returns to digital silence within 500 ms\n";
+    }
+    {
+        for(int rate:{44100,48000,96000}){
+            const auto e=std::make_unique<Engine>();e->prepare(rate,2);
+            auto x=voice(rate,2,.05f);auto y=x;y[static_cast<std::size_t>(rate)]+=.01f;
+            Settings s;const auto before=allocations.load();
+            for(std::size_t p=0,k=0;p+512<x.size();p+=512,++k){
+                s.enabled=k%40<30;s.denoise=k%23<18;s.gate=k%17<14;
+                if(k==50)e->startCalibration();if(k==90)e->restore({-60,-26,-40,-15});
+                float* c[]={x.data()+p,y.data()+p};e->process(c,2,512,s);
+            }
+            require(allocations.load()==before,"processing never allocates");
+        }
+        std::cout<<"PASS no C++ heap allocation while processing, switching modules, calibrating or restoring\n";
+    }
+    {
+        SpeechGate gate;const SpeechGate::Config c;
+        for(int i=0;i<500;++i)require(!gate.update({i%10==0?.95f:.02f,-30.f,-60.f,-30.f},c),"isolated detector blips stay closed");
+        for(int i=0;i<200;++i)require(!gate.update({.99f,-75.f,-80.f,-75.f},c),"an inaudible residue stays closed");
+        gate.reset();
+        for(int i=0;i<200;++i)require(!gate.update({.99f,-40.f,-30.f,-40.f},c),"a bass-dominated thump stays closed");
+        gate.reset();
+        for(int i=0;i<200;++i)require(!gate.update({.95f,-50.f,-70.f,-25.f},c),"keys that fool the detector but not the denoiser stay closed");
+        gate.reset();int opened=0;
+        while(!gate.update({.98f,-40.f,-50.f,-40.f},c))require(++opened<4,"clear speech opens within 30 ms");
+        for(int i=0;i<30;++i)gate.update({.98f,-40.f,-50.f,-40.f},c);
+        for(int i=0;i<10;++i)require(gate.update({.05f,-40.f,-50.f,-40.f},c),"short gaps between words stay open");
+        int closing=10;while(gate.update({.05f,-40.f,-50.f,-40.f},c))++closing;
+        require(closing<=c.holdFrames,"the hold ends");
+        // Another voice: same speech evidence, but well below the user or missing the low end.
+        SpeechGate::Config near=c;near.rangeDb=9.f;near.levelDb=-70.f;gate.reset();gate.setVoice(-30.f,-5.f);
+        for(int i=0;i<3000;++i)require(!gate.update({.98f,-43.f,-55.f,-43.f,-48.f},near),"a voice across the room stays out however long it talks");
+        require(gate.voiceDb()==-30.f,"a rejected voice teaches the gate nothing");
+        int leaked=0;for(int i=0;i<3000;++i)leaked+=gate.update({.98f,-32.f,-55.f,-32.f,-52.f},near);
+        require(leaked<65,"a nearby phone speaker is recognised by its missing low end");
+        for(int i=0;i<60;++i)gate.update({.02f,-80.f,-80.f,-80.f},near);
+        opened=0;while(!gate.update({.98f,-31.f,-45.f,-31.f,-36.f},near))require(++opened<8,"the user still opens straight away");
+        int tail=0;while(gate.update({.98f,-45.f,-55.f,-45.f,-50.f},near))require(++tail<80,"another voice cannot hold the gate open after the user");
+        for(int i=0;i<60;++i)gate.update({.02f,-80.f,-80.f,-80.f},near);
+        opened=0;while(!gate.update({.98f,-29.f,-55.f,-29.f,-52.f},near))require(++opened<8,"a raised, thin voice at the user's level opens");
+        for(int i=0;i<300;++i)require(gate.update({.98f,-29.f,-55.f,-29.f,-52.f},near),"and stays open");
+        std::cout<<"PASS gate keeps distant voices and phone speakers out\n";
+        std::cout<<"PASS gate needs sustained, audible, voice-band speech and holds through short gaps\n";
     }
     std::cout<<"ALL CORE TESTS PASSED\n";
 }

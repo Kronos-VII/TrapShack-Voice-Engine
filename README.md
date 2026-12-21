@@ -1,22 +1,22 @@
 # TrapShack Voice Engine
 **Engineering preview / source code** · Windows x64 VST3 target
 
-A native, local, all-in-one microphone processing project designed for voice chat and gaming. Black #090909 and Netflix-red #E50914 product identity. No browser engine, networking, cloud inference, accounts or artificial status indicators.
+A native, local, all-in-one microphone processor for voice chat and gaming, with a charcoal and red interface. No browser engine, networking, cloud inference or accounts.
 
 ## Preview status
-Version 0.1.0 passed Windows pluginval strictness 5 after installation. Version 0.3.0 adds automatic and manual tuning. Build and validate this version on Windows before using it in Wave Link.
+Version 0.6.1 stops cutting off raised, high-pitched and shouted speech, and copes better with echoey rooms. Version 0.6.0 learns how loud you are at your mic and keeps out quieter voices and phones on speaker. Mic setup is now one step: talk normally for about five seconds. Version 0.5.0 replaced the noise removal and Smart Gate. Typing, clicks and desk knocks on their own now become digital silence in nearly all cases, and soft speech is no longer chopped at high gate strength. See the [before/after report](docs/BEFORE-AFTER-v0.5.0.md). The live Wave Link and Discord check is still pending.
 
-The preview removes stationary or slowly changing noise using conventional spectral processing. It includes a level-based adaptive gate and microphone level calibration. Voice Lock, overlapping-speaker separation, neural denoising, and room echo removal are future work. Background voices and crying can still pass through, especially when they overlap your speech.
+Noise Removal uses RNNoise, a small speech denoiser that runs locally on the CPU. Smart Gate opens on evidence of speech, not on level alone. Voice Lock, overlapping-speaker separation, and room echo removal are future work. Other voices near the mic and crying can still pass through, especially when they overlap your speech.
 
 ## Implemented portable engine
-- Fixed-capacity stereo or mono, native floating-point C++ with FFT-based spectral noise suppression and a measured quiet-room noise estimate.
-- Adaptive expansion with a smoothed detector, separate opening and closing thresholds, and a hold to protect quiet syllables and word endings. The detector uses the existing processing delay for lookahead.
+- Mono or stereo processing in native C++. RNNoise runs at 48 kHz, and other sample rates are resampled around it. A mono mic on a stereo channel runs the model once.
+- Smart Gate needs several frames of speech evidence, a clear voice band after denoising, and most of that band surviving the denoiser. Higher Gate strength asks for more evidence and closes sooner. At 50% and above, a closed gate outputs exact zeros. The processing delay lets the gate open before the word starts. It also compares each voice with yours. Voices well below your level stay out, and so do phone speakers, which lack low end.
 - Optional 75 Hz rumble cut, three broad EQ bands, soft-knee compressor, de-esser, calibrated makeup gain, and a linked sample-peak limiter.
-- One-button guidance through room sound, normal speech, quiet speech, and a loud callout. Brief room interruptions can be ignored when enough steady audio remains. If the capture clips or lacks a usable level, the app keeps the active calibration and explains what to retry.
-- Fixed processing delay: 512 samples at 44.1/48 kHz, 1024 at 96 kHz, 2048 at 192 kHz. Bypass is delay-aligned with smoothed transitions. Noise Removal off and bypass keep the same delay while skipping FFT work. Host and device latency are additional.
-- No audio-callback heap allocation, locks, I/O, network or model inference in the engine.
-- Calibration levels persist with the plugin state, including legacy room and speech references. The automatic EQ profile and the manual settings are stored independently. The spectral noise profile is transient and adapts during quiet frames. An interrupted room recording never commits its average spectrum.
-- JUCE wrapper source exposes host parameters, mono/stereo matched bus layouts, state persistence, latency reporting, real output level history, reduction meters, a held input clipping indicator, and approximate callback budget.
+- Mic setup is one step. It counts only speech, so pauses, clicks and typing do not spoil it. It measures your level, your tone and the room between words. The gate also learns your voice by itself during use, and the learned level is saved with the preset.
+- Fixed processing delay: 1536 samples (32 ms) at 48 kHz, 1463 at 44.1 kHz and 3172 at 96 kHz. Original is delay-aligned with smoothed transitions. Host and device latency are additional.
+- No heap allocation, locks, file access or network use in the audio callback.
+- Calibration levels persist with the plugin state, including legacy room and speech references. The automatic EQ profile and the manual settings are stored independently. An interrupted room recording never commits its average spectrum.
+- JUCE wrapper source exposes host parameters, mono/stereo matched bus layouts, state persistence, latency reporting, input and output meters, a held input clipping indicator, reduction meters, and approximate callback budget.
 
 ## Build and install on Windows
 
@@ -32,25 +32,34 @@ Install Visual Studio 2022 Build Tools with **Desktop development with C++** and
 
 The first build downloads pinned JUCE and the launcher downloads a checksum-verified copy of pluginval. Automated validation runs at strictness 5 with GUI tests disabled. For a manual host smoke check, open the editor in Wave Link and test live audio, bypass and state restoration.
 
+Options **1** and **2** also save a ready-to-share kit in `dist/`. After option **4**, GitHub builds and tests the new version again and then publishes that kit on the [Releases page](https://github.com/Kronos-VII/TrapShack-Voice-Engine/releases). Nothing is released if the build or a test fails. Merging a pull request that raises the version does the same. A version is released only once.
+
 The launcher uses the version in `CMakeLists.txt`. Build and install keep that version. Publish increases the patch number, for example `0.3.0 → 0.3.1`, and the tag and GitHub Actions artifacts use that same number. Use an existing clone if the GitHub repository already contains commits. For a new, empty repository, the launcher sets up the local checkout on the first publish. Git for Windows may ask you to sign in. The release commit stages the listed project source, tests, documentation, and workflow paths. Review the list before confirming.
 
 For scripted builds, use `Build-Windows.ps1` directly. It supports `-CoreOnly`, `-Jobs` and `-JucePath`. To validate by hand, open the built `TrapShack Voice Engine.vst3` bundle in pluginval.
 
-**Do not distribute compiled binaries until reviewing the applicable JUCE/VST3 license obligations.** JUCE is dual licensed. This project does not assign a commercial license to third-party components and does not include third-party model weights.
+**Do not distribute compiled binaries until reviewing the applicable JUCE/VST3 license obligations.** JUCE is dual licensed. This project does not assign a commercial license to third-party components. It includes the RNNoise source and model, both BSD-3; see `third_party/rnnoise/COPYING` and `PROVENANCE.md`.
 
 ## Low CPU use on Windows
 
-Use a mono signal at 48 kHz where your audio interface and host allow it. Leave Noise Removal on when you need it. In a quiet room, turning off **Noise removal** under **Processing** removes the FFT cost while keeping the gate, tone, dynamics, and peak protection available. Give the host the buffer size it needs to avoid dropouts, and check **Settings → Callback time / audio budget** with your game running.
+Use a mono signal at 48 kHz where your audio interface and host allow it. Leave Noise Removal on when you need it. In a quiet room, turning off **Noise removal** under **Advanced** removes most of the CPU cost while keeping the gate, tone, dynamics, and peak protection available. Give the host the buffer size it needs to avoid dropouts, and check **Advanced → Settings → Callback time / audio budget** with your game running.
 
-The Linux callback benchmark used 48 kHz mono, 128-sample blocks, and five 30-second synthetic runs. The median for calibrated processing was 0.32% of the audio block budget with Noise Removal on and 0.10% with it off. Windows drivers, host overhead, CPU scheduling, and gaming load require measurements on the target PC.
+The DSP keeps the same lookahead at each sample rate. For measurements, use a 48 kHz mono stream and observe callback time with the actual host, drivers, microphone and game running. The callback benchmark exercises the DSP separately from Windows host and driver overhead.
 
 ## Auto and manual tuning
 
-Open **Tuning** after running the 13-second microphone calibration.
+On **Home**, check the input meter and select **Set up my mic → Start setup**. Talk normally until the bar fills. Effects start with default settings and apply a measured profile after successful setup. **Noise cleanup** adjusts Noise Removal. **Voice leveling** adjusts compressor strength in Automatic mode and links to the compressor in Manual mode. **Original / Processed** is available on every screen.
 
-- **Vocal EQ** starts in Automatic mode. It uses broad-band levels measured during normal speech and keeps each correction within 3 dB. The room sample helps avoid boosting bands where there is too little clean speech. Run calibration again after changing microphones, position, or input gain. Turn **Automatic** off to adjust Low, Mid, and High by up to 6 dB. The **Presence** control on Processing remains available as a broad brightness trim.
-- **Compressor** starts in Automatic mode. Normal speech and the loud callout set its threshold and ratio. **Auto strength** controls the intensity. Turn **Automatic** off to set **Threshold** and **Ratio** directly. The gain-reduction readout shows how much compression the signal is receiving.
-- You can switch between Automatic and manual tuning without rewriting the other mode's settings. Presets from older versions keep their existing settings, and the new controls start at their defaults. Recalibrate an older preset to get measured EQ.
+- **Vocal EQ** in Advanced starts in Automatic mode. It uses broad-band levels measured during normal speech and keeps each correction within 3 dB. The room sample helps avoid boosting bands where there is too little clean speech. Run calibration again after changing microphones, position, or input gain. Choose **Manual** to adjust Body, Definition and Brightness by up to 6 dB. The **Presence** control in **Settings** provides a broad brightness trim.
+- **Compressor** in Advanced starts in Automatic mode. Your normal speech sets its threshold and ratio. **Voice leveling** controls the intensity. Choose **Manual** to set **Threshold** and **Ratio** directly. Threshold controls when compression kicks in, and Ratio controls how strongly it turns loud speech down. The gain-reduction meter shows how much compression the signal is receiving.
+- EQ and compression modes are independent. Switching modes retains your adjustments, and each Manual card has its own **Reset sliders** button. Presets from older versions keep their existing settings. Recalibrate a preset that lacks measured EQ to add it.
+- **Noise control** gives separate controls for Noise Removal and Smart Gate. **Output** holds the Auto gain toggle, speech target, and peak ceiling. **Settings** holds De-esser, Presence, meters and diagnostics.
+
+## Tune the gate for a shared room
+
+In **Advanced → Noise control**, turn on **Smart gate** and **Noise removal**. Higher **Gate strength** makes it harder for quieter sounds to open the gate and reduces leakage during pauses. It should still open for your voice. The **Gate reduction** reading shows when the gate is attenuating the mic. Use **Original / Processed** to compare while tapping the desk during a pause.
+
+**Block other voices** starts at **0 dB**. Raise it if other people or a phone get through; 2 to 3 dB is a useful step, but it also cuts more of your soft speech. Lower it if your soft words drop out. A person as loud as you at the mic, or a voice that overlaps yours, can still pass.
 
 ## Signal order in Wave Link
 
@@ -63,23 +72,22 @@ Noise removal → Rumble cut and EQ → Gate → De-esser → Compressor → Gai
 The gate uses the existing signal delay to open before speech. The compressor reacts to the gated and de-essed signal, and the limiter catches peaks after makeup gain. If you add external effects later, any processor that boosts level after TrapShack can push the final output above its ceiling. Track the final output level in Wave Link.
 
 ## Run core tests without JUCE
-Linux/macOS (C++20 compiler):
-```sh
-g++ -std=c++20 -O3 -Wall -Wextra -Wpedantic -I src tests/core_tests.cpp -o tve_core_tests
-./tve_core_tests
-```
-Or `cmake -S . -B build-core -DTVE_CORE_ONLY=ON` then `cmake --build build-core` and `ctest --test-dir build-core --output-on-failure`. Windows: `Build-Windows.ps1 -CoreOnly`.
+Use `cmake -S . -B build-core -DTVE_CORE_ONLY=ON` then `cmake --build build-core` and `ctest --test-dir build-core --output-on-failure`. Windows: `Build-Windows.ps1 -CoreOnly`.
 
 ## Usage after validation
-For Standalone testing, select the intended input and output in the app’s audio settings. JUCE mutes input by default to prevent feedback. Use headphones before enabling monitoring. Start with your microphone's hardware gain adjusted so your loudest speech does not clip. On Overview select **Start calibration** and follow the prompts for **room** (3 seconds), **normal speech** (4 seconds), **quiet speech** (3 seconds), and **loud speech** (3 seconds). Use your normal microphone position throughout. If the room stays busy, wait for a steadier stretch. A rejected attempt leaves the previous settings active. On the Processing page adjust only what you need. Avoid stacking multiple gates/denoisers during comparison. Compare loudness-matched audio before deciding whether this is better.
+For Standalone testing, select the intended input and output in the app’s audio settings. JUCE mutes input by default to prevent feedback. Use headphones before enabling monitoring. Start with your microphone's hardware gain adjusted so your loudest speech does not clip. Use **Set up my mic** and talk normally until the bar fills. Be the closest voice to the mic. Repeat setup if your microphone, distance, hardware gain or usual room noise changes. **Original** plays the unprocessed mic at the same delay, and **Processed** turns the effects back on. The comparison retains your settings. Avoid stacking multiple gates and denoisers during comparison. Compare at matched loudness to judge the processing.
 
 ## Source layout
 - src/VoiceDSP.h — portable DSP and metering
-- src/Calibration.h — guided capture, voice level and spectral analysis
+- src/KeyboardCleanup.* — denoiser wrapper, resampling and speech gate
+- third_party/rnnoise — RNNoise source, model and licence
+- src/Calibration.h — guided capture, voice level and voice spectrum analysis
 - src/VoiceTuning.h — smoothed voice EQ and soft-knee compression curve
 - src/PluginProcessor.* — JUCE VST3 wrapper, host state and parameters
 - src/PluginEditor.* — native UI, four consistent pages
 - tests/core_tests.cpp — deterministic behavioral and stress tests
+- tests/host_tests.cpp — loads the built VST3: latency, bypass, silence, presets and callback timing
+- tests/measure/ — repeatable before/after measurements on recordings
 - docs/test-results.txt and sanitizer-results.txt — actual local test output
 - docs/RESEARCH-AND-VALIDATION.md — sources, architecture and acceptance gates
 - Build-Windows.ps1 / Install-Preview.ps1 — build and optional install

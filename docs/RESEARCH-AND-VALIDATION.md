@@ -28,4 +28,58 @@ Next: evaluate RNNoise versus DeepFilterNet on representative microphones and In
 8. Verify interface screenshots and all controls: alignment at 760x540, 900x640 and 1260x896, DPI 100–200%, live metrics, unavailable feature states, accessibility/keyboard focus, bypass and calibration cancellation. Do not ship fake indicators or fabricated benchmark data.
 
 ## Current test context
-Tests are synthetic and use deterministic noise/sine waveforms, not real microphone recordings. They exercise the audio engine, not the JUCE plugin, Windows runtime, or actual game load. Timing is wall time in the shared Linux environment, not an estimate of PC-wide CPU percentage. No voice separation, perceptual MOS or gaming performance claim is made.
+The portable regression suite generates deterministic input and exercises the audio engine. The recorded-speech comparison below uses spoken digits mixed with generated noise. Host validation was performed on Linux. Windows Wave Link, listening quality across microphones, and performance while gaming remain release checks.
+
+## Desk noise and shared-room setup in v0.3.2
+
+The pause expander uses separate opening and closing criteria and a hold, as used in broadcast gate designs. It checks for sustained speech-band energy across short frames, using lookahead already available in the STFT. This keeps individual peaks from immediately opening the gate. [OBS noise gate implementation](https://github.com/obsproject/obs-studio/blob/master/plugins/obs-filters/noise-gate-filter.c)
+
+Short high-band transients use a bounded reduction in the existing overlap-add path. WebRTC illustrates a more elaborate transient suppressor with detection and suppression stages. Xiph RNNoise documents a hybrid recurrent noise suppression path and the model files it requires. These are references for evaluating stronger future suppression under the plugin's CPU and latency budget. [WebRTC transient suppression](https://github.com/webrtc-sdk/webrtc/blob/main/modules/audio_processing/transient/transient_suppressor_impl.cc) · [Xiph RNNoise paper and implementation](https://github.com/xiph/rnnoise)
+
+The room check estimates the quiet portion of its level distribution and skips the average noise spectrum after a loud interruption. It can extend the room window or keep the previous room settings and continue measuring foreground speech. Voice capture excludes brief high-crest spikes and isolated clipped frames. A continuous competing speaker can still interfere with calibration and can pass through processing.
+
+In the gate-only comparison, three Free Spoken Digit Dataset clips were normalized to −43 dBFS RMS and mixed with Gaussian noise at −53 dBFS RMS. v0.3.2 reduced idle portions by 27.0 dB, compared with 20.8 dB in v0.3.0. The level of each spoken segment in the mix stayed within 0.23 dB of the input. The portable tests also exercise synthetic click/desk transients, clipped samples, a quiet room, and a busy-room fallback. Verify real desk recordings and overlapping voices in Wave Link on the target Windows machine. [Free Spoken Digit Dataset, CC BY-SA 4.0](https://github.com/Jakobovski/free-spoken-digit-dataset/tree/26eb9aaf76e81b692f806f9140c2d2777410d7a1)
+
+The v0.3.2 Linux VST3 passed pluginval strictness 10. The launcher's validation profile produced 17 passing tests with a compatible JUnit report on Linux. The core tests passed from a fresh source ZIP extraction, and the same DSP code passed AddressSanitizer and UndefinedBehaviorSanitizer.
+
+In a DSP-only Linux run at 48 kHz mono with 128-sample blocks, v0.3.2 used 13.51 µs median thread CPU time with Noise Removal on and 3.19 µs with it off. The previous DSP used 13.08 µs and 3.04 µs for the same synthetic workload. Separate wall-clock runs on the shared machine recorded occasional deadline misses, so these figures describe thread CPU work under the test workload. Processing still adds 512 samples (10.7 ms) at 48 kHz. Windows callback timing and dropouts during a game remain to be measured.
+
+## Home and Advanced validation in v0.4.0
+
+The Linux VST3 passed pluginval strictness 10 and CTest. A separate VST3 host opened the compiled editor, checked 900×640 and 760×540 layouts, and drove the controls with simulated mouse and keyboard input. The checks covered live input, clipping and silence, audition switching, calibration cancel and completion, the stored measured EQ and levels, independent Automatic/Manual modes, numeric entry, scoped EQ reset, and enabling Noise Removal from Home. The host also verified bypass alignment at 44.1, 48 and 96 kHz and a preset state round-trip.
+
+The processor, parameter IDs and DSP sources are unchanged from v0.3.2. The separate host produced the same measured levels on the prior speech and desk-noise fixture. Native Windows and the Wave Link hardware check remain pending for v0.4.0.
+
+### Windows build kit test fix
+
+A Windows x64 build produced the VST3 and Standalone executable, then CTest reported an immediate segmentation fault in the DSP test executable. The test suite allocated one large engine per case inside its main function. Building the original suite on Linux with stack-slot reuse disabled reproduced the immediate crash under a 1 MiB stack limit. The reported main stack frame was about 3.5 MiB. Moving the test instances to heap storage reduced the reported frame to about 40 KiB and the complete suite passed with the same stack limit. The build kit still runs CTest and plugin validation before installation. A native Windows rerun of the fix is pending.
+
+## Gate and transient checks in v0.4.1
+
+The upper end of the gate strength control raises the required speech-band evidence, deepens attenuation, and shortens reopening leakage after a phrase. A steep, sharp impact can delay opening while the gate is already closed. Noise Removal detects sudden bass-dominant bursts and only cuts the lowest FFT bins, using the existing processing delay. Gate threshold trim adjusts the automatic opening level. Older presets receive a neutral 0 dB trim.
+
+The Linux comparison used mono at 48 kHz, a common saved mic profile, Gate strength at 100%, Noise Removal at 72%, and the other effects enabled. Each value below is the level of the interference left in the output relative to the input interference, estimated by subtracting a matched render without the event. Nonlinear processing can contribute to that residual. The desk thump is synthetic. Knocks, mouse clicks, typing and crying are recorded reference sounds. Recorded speech fixtures were normalized to fixed levels and mixed with generated room noise.
+
+| Isolated event or condition | v0.4.0 | v0.4.1 |
+| --- | ---: | ---: |
+| Synthetic desk thump during pause | −1.2 dB | −63.8 dB |
+| Recorded mouse clicks during pause | +4.8 dB | −55.3 dB |
+| Recorded typing during pause | +5.8 dB | −54.6 dB |
+| Three recorded wood knock clips during pauses | +3.7 to +4.9 dB | −55.3 to −6.9 dB |
+| Synthetic desk thump during speech | +0.3 dB | −3.2 dB |
+| Background talker during speech | +5.3 dB | +5.3 dB |
+| Two isolated distant-speech clips, v0.4.1 trim raised to +7 dB | +5.7 to +5.9 dB | −54.3 to −54.2 dB |
+
+The six clean soft, normal and loud speech excerpts changed by less than 0.3 dB relative to v0.4.0, including the run with +7 dB trim. This is an excerpt-level measurement. The strong setting can still reject very soft speech or let through a loud nearby voice or cry. A broadband knock during speech remained audible. The portable suite adds regressions for ringing impacts, desk thumps after speech, a raised threshold, and low thumps during voiced audio.
+
+A synthetic Linux DSP benchmark at 48 kHz mono with 128-sample blocks measured 13.50 µs median thread CPU time for v0.4.0 and 13.67 µs for v0.4.1 with Noise Removal on. The processing delay remains 512 samples at 48 kHz. Wave Link validation and CPU measurements on Windows are pending.
+
+Recorded fixtures were used for local QA. [ESC-50, revision 33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6](https://github.com/karolpiczak/ESC-50/tree/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6) · [Free Spoken Digit Dataset, revision 26eb9aaf76e81b692f806f9140c2d2777410d7a1](https://github.com/Jakobovski/free-spoken-digit-dataset/tree/26eb9aaf76e81b692f806f9140c2d2777410d7a1)
+
+## RNNoise and speech gate in v0.5.0
+
+This replaces the spectral noise removal and level-based gate described above. RNNoise v0.2 was chosen because its source and released model are BSD-3, it runs at 48 kHz, and one 10 ms frame takes about 45 µs. The smaller released model was used. Its delay is 1440 samples, plus 96 for the gate fade, so the earlier target of under 20 ms added latency is not met.
+
+RNNoise's speech probability can be fooled by dull, rapid keys while its denoiser still removes most of their energy. The gate therefore also requires most of the voice band to survive denoising. On the tuning recordings that rule cut false openings by 44% (7.1 to 4.0 per minute), with speech loss at normal and loud levels unchanged to within 0.02 percentage points.
+
+Results, checks and limits are in [BEFORE-AFTER-v0.5.0.md](BEFORE-AFTER-v0.5.0.md). The method is in [tests/measure](../tests/measure/README.md).

@@ -16,32 +16,41 @@ struct Calibration {
     bool guided() const noexcept { return quietDb < 0.f && loudDb < 0.f; }
 };
 
-enum class Stage { idle, room, normal, quiet, loud, complete, rejected };
-enum class CalibrationIssue { none, clipping, roomNoise, tooQuiet, tooShort, speakSofter };
+enum class Stage { idle, listening, complete, rejected };
+enum class CalibrationIssue { none, clipping, tooQuiet, tooShort };
 
-inline bool isCapturing(Stage stage) noexcept {
-    return stage >= Stage::room && stage <= Stage::loud;
-}
+inline bool isCapturing(Stage stage) noexcept { return stage == Stage::listening; }
 
+// One step: the user talks normally until enough speech has been heard. The
+// speech detector picks the frames, so pauses, clicks and typing are ignored
+// and nothing depends on speaking during a fixed slot.
 class CalibrationCapture {
-    static constexpr int framesPerSecond = 50;
-    static constexpr int settlingFrames = 20;
-    static constexpr int lowestDb = -100;
+public:
+    // What the speech detector knows about the current moment.
+    struct Heard { float probability = 0.f, syllableDb = -200.f; };
 
-    int frameSize = 960;
-    int samples = 0;
-    int frames = 0;
-    int voicedFrames = 0;
-    int loudestRoomFrame = lowestDb;
-    bool cleanRoomProfile = false;
+private:
+    static constexpr int framesPerSecond = 50;
+    static constexpr int neededFrames = 4 * framesPerSecond;
+    static constexpr int enoughFrames = 3 * framesPerSecond / 2;
+    static constexpr int longestCapture = 30 * framesPerSecond;
+    static constexpr int lowestDb = -100;
+    static constexpr int quietestVoiceDb = -58;
+    // Typical spacing between soft, normal and raised voices on one mic.
+    static constexpr float typicalSoftDrop = 14.f;
+    static constexpr float typicalLoudRise = 10.f;
+    using Histogram = std::array<int, 1 - lowestDb>;
+
+    float framePeak = 0.f, previousFloorDb = -58.f;
+    int frameSize = 960, samples = 0, frames = 0;
+    int voicedFrames = 0, clippedFrames = 0, roomFrames = 0, sinceSpeech = 0;
+    bool cleanRoomProfile = false, analyzeTone = false;
     std::array<double, 2> energy{};
-    std::array<int, 1 - lowestDb> histogram{};
+    Histogram speechLevels{}, roomLevels{}, syllables{};
     std::array<float, 4> analysisAlpha{};
     std::array<std::array<float, 4>, 2> analysisFilter{};
     std::array<std::array<double, 3>, 2> frameBands{};
     std::array<double, 3> roomBands{}, speechBands{};
-    int roomBandFrames = 0;
-    bool analyzeTone = false;
 
     void measureTone(const std::array<float, 2>& input) noexcept {
         for (std::size_t ch = 0; ch < input.size(); ++ch) {
@@ -58,11 +67,11 @@ class CalibrationCapture {
     }
 
     void finishTone() noexcept {
-        if (!analyzeTone || roomBandFrames == 0 || voicedFrames == 0) return;
+        if (!analyzeTone || voicedFrames == 0) return;
 
         std::array<float, 3> voice{}, noise{};
         for (std::size_t i = 0; i < voice.size(); ++i) {
-            noise[i] = static_cast<float>(roomBands[i] / roomBandFrames);
+            noise[i] = cleanRoomProfile ? static_cast<float>(roomBands[i] / roomFrames) : 0.f;
             const float measured = static_cast<float>(speechBands[i] / voicedFrames);
             voice[i] = std::max(1.e-10f, measured - (cleanRoomProfile ? noise[i] : 0.f));
         }
@@ -83,82 +92,39 @@ class CalibrationCapture {
         result.eqMeasured = true;
     }
 
-    int percentile(float fraction) const noexcept {
-        const int rank = std::max(1, static_cast<int>(std::ceil(fraction * voicedFrames)));
-        int seen = 0;
-        for (std::size_t i = 0; i < histogram.size(); ++i) {
-            seen += histogram[i];
-            if (seen >= rank) return lowestDb + static_cast<int>(i);
-        }
+    static void count(Histogram& h, float db) noexcept {
+        ++h[static_cast<std::size_t>(std::clamp(static_cast<int>(std::lround(db)), lowestDb, 0) - lowestDb)];
+    }
+    static int percentile(const Histogram& h, float fraction, int from = lowestDb) noexcept {
+        int total = 0, seen = 0;
+        for (int db = from; db <= 0; ++db) total += h[static_cast<std::size_t>(db - lowestDb)];
+        const int rank = std::max(1, static_cast<int>(std::ceil(fraction * static_cast<float>(total))));
+        for (int db = from; db <= 0; ++db)
+            if ((seen += h[static_cast<std::size_t>(db - lowestDb)]) >= rank) return db;
         return lowestDb;
     }
-
-    int durationFrames() const noexcept {
-        return (stage == Stage::normal ? 4 : 3) * framesPerSecond;
+    // Median of the nearest voice. Quieter talkers in the background are left out.
+    static int nearVoice(const Histogram& h) noexcept {
+        return percentile(h, 0.5f, std::max(lowestDb, percentile(h, 0.9f) - 12));
     }
 
-    void advance(Stage next) noexcept {
-        stage = next;
-        samples = frames = voicedFrames = 0;
-        energy.fill(0.);
-        frameBands = {};
-        analysisFilter = {};
-        histogram.fill(0);
-    }
-
-    void finishStage() noexcept {
-        const int middle = percentile(0.50f);
-        switch (stage) {
-            case Stage::room: {
-                const int floor = percentile(0.35f);
-                if (floor > -32 || percentile(0.70f) - floor > 6) {
-                    reject(CalibrationIssue::roomNoise);
-                    return;
-                }
-                // A brief interruption may leave a usable floor without
-                // leaving a representative average spectrum.
-                cleanRoomProfile = percentile(0.90f) - floor <= 6 && loudestRoomFrame - floor <= 14;
-                result.floorDb = static_cast<float>(std::max(-90, floor));
-                advance(Stage::normal);
-                return;
-            }
-            case Stage::normal:
-                if (middle < -47) {
-                    reject(voicedFrames < 8 ? CalibrationIssue::tooShort : CalibrationIssue::tooQuiet);
-                    return;
-                }
-                if (voicedFrames < 45) {
-                    reject(CalibrationIssue::tooShort);
-                    return;
-                }
-                result.voiceDb = static_cast<float>(std::min(-8, middle));
-                finishTone();
-                advance(Stage::quiet);
-                return;
-            case Stage::quiet:
-                if (voicedFrames < 30) {
-                    reject(voicedFrames < 8 ? CalibrationIssue::tooQuiet : CalibrationIssue::tooShort);
-                    return;
-                }
-                if (middle > result.voiceDb + 3.f) {
-                    reject(CalibrationIssue::speakSofter);
-                    return;
-                }
-                result.quietDb = std::min(result.voiceDb, static_cast<float>(middle));
-                advance(Stage::loud);
-                return;
-            case Stage::loud:
-                if (voicedFrames < 25) {
-                    reject(CalibrationIssue::tooShort);
-                    return;
-                }
-                // A mic with hardware compression may report the same level in both steps.
-                result.loudDb = std::clamp(static_cast<float>(percentile(0.80f)), result.voiceDb, -3.f);
-                stage = Stage::complete;
-                return;
-            default:
-                return;
-        }
+    void finish() noexcept {
+        if (clippedFrames * 10 > voicedFrames) { reject(CalibrationIssue::clipping); return; }
+        const int level = nearVoice(speechLevels);
+        if (level < quietestVoiceDb) { reject(CalibrationIssue::tooQuiet); return; }
+        result.voiceDb = static_cast<float>(std::min(-8, level));
+        // The gaps between words are the room. With too few, keep the last one.
+        const int floor = percentile(roomLevels, 0.25f);
+        const bool heardRoom = roomFrames >= 15 && floor <= level - 6;
+        // A room level close to the voice would be refused when the preset loads.
+        result.floorDb = std::clamp(heardRoom ? static_cast<float>(floor)
+                                              : std::min(previousFloorDb, result.voiceDb - 6.f), -90.f, -30.f);
+        cleanRoomProfile = heardRoom && floor <= level - 15;
+        result.quietDb = std::clamp(result.voiceDb - typicalSoftDrop,
+                                    std::min(result.voiceDb, std::max(-69.f, result.floorDb + 6.f)), result.voiceDb);
+        result.loudDb = std::min(-3.f, result.voiceDb + typicalLoudRise);
+        finishTone();
+        stage = Stage::complete;
     }
 
     void reject(CalibrationIssue reason) noexcept {
@@ -171,68 +137,62 @@ public:
     CalibrationIssue issue = CalibrationIssue::none;
     Calibration result{};
 
-    void start(double sampleRate) noexcept {
+    void start(double sampleRate, float currentFloorDb = -58.f) noexcept {
+        *this = {};
         frameSize = static_cast<int>(std::lround(sampleRate / framesPerSecond));
-        loudestRoomFrame = lowestDb;
-        cleanRoomProfile = false;
+        previousFloorDb = currentFloorDb;
         analyzeTone = sampleRate >= 16000.;
         constexpr std::array<float, 4> bands{85.f, 240.f, 2200.f, 6200.f};
         for (std::size_t i = 0; i < bands.size(); ++i)
             analysisAlpha[i] = 1.f - std::exp(-6.283185307f * bands[i] / static_cast<float>(sampleRate));
-        roomBands.fill(0.);
-        speechBands.fill(0.);
-        roomBandFrames = 0;
-        result = {};
-        issue = CalibrationIssue::none;
-        advance(Stage::room);
+        stage = Stage::listening;
     }
 
-    bool canUseRoomSpectrum() const noexcept { return cleanRoomProfile; }
+    // The user's level as the gate measures it.
+    float gateVoiceDb() const noexcept { return static_cast<float>(nearVoice(syllables)); }
+    float progress() const noexcept { return static_cast<float>(voicedFrames) / static_cast<float>(neededFrames); }
 
-    bool roomReady() const noexcept { return stage == Stage::room && frames >= settlingFrames; }
-
-    float progress() const noexcept {
-        return static_cast<float>(frames) / static_cast<float>(durationFrames());
-    }
-
-    // Result changes only on a frame boundary or a clipped sample.
-    bool observe(const std::array<float, 2>& input, float peak) noexcept {
-        if (peak >= 0.999f) {
-            reject(CalibrationIssue::clipping);
-            return true;
-        }
-
-        const bool measuringTone = analyzeTone && (stage == Stage::room || stage == Stage::normal);
-        if (measuringTone) measureTone(input);
-
+    // Update the capture only at frame boundaries.
+    bool observe(const std::array<float, 2>& input, float peak, const Heard& heard) noexcept {
+        if (stage != Stage::listening) return false;
+        framePeak = std::max(framePeak, peak);
+        if (analyzeTone) measureTone(input);
         energy[0] += input[0] * input[0];
         energy[1] += input[1] * input[1];
         if (++samples < frameSize) return false;
 
+        // Read the stronger channel so a silent second input doesn't skew the reference.
         const std::size_t dominant = energy[1] > energy[0] ? 1u : 0u;
         const float power = static_cast<float>(energy[dominant] / frameSize);
-        const int level = std::clamp(static_cast<int>(std::lround(10.f * std::log10(std::max(1.e-10f, power)))), lowestDb, 0);
-        energy.fill(0.);
-        samples = 0;
-        if (frames >= settlingFrames) {
-            // Read the stronger channel so a silent second input doesn't skew the reference.
-            const float margin = stage == Stage::normal ? 10.f : 6.f;
-            const float minimum = stage == Stage::quiet ? -69.f : -56.f;
-            if (stage == Stage::room || level >= std::max(minimum, result.floorDb + margin)) {
-                ++histogram[static_cast<std::size_t>(level - lowestDb)];
-                ++voicedFrames;
-                if (measuringTone) {
-                    auto& totals = stage == Stage::room ? roomBands : speechBands;
-                    for (std::size_t i = 0; i < totals.size(); ++i)
-                        totals[i] += frameBands[dominant][i] / frameSize;
-                    if (stage == Stage::room) ++roomBandFrames;
-                }
-            }
-            if (stage == Stage::room) loudestRoomFrame = std::max(loudestRoomFrame, level);
+        const float level = 10.f * std::log10(std::max(1.e-10f, power));
+        const bool speaking = heard.probability > 0.8f && heard.syllableDb > lowestDb;
+        sinceSpeech = heard.probability > 0.2f ? 0 : sinceSpeech + 1;
+        std::array<double, 3>* totals = nullptr;
+        if (speaking) {
+            ++voicedFrames;
+            clippedFrames += framePeak >= 0.999f;
+            count(speechLevels, level);
+            count(syllables, heard.syllableDb);
+            totals = &speechBands;
+        } else if (sinceSpeech > 5) {
+            ++roomFrames;
+            count(roomLevels, level);
+            totals = &roomBands;
         }
+        if (totals != nullptr)
+            for (std::size_t i = 0; i < totals->size(); ++i)
+                (*totals)[i] += frameBands[dominant][i] / frameSize;
 
+        framePeak = 0.f;
+        energy.fill(0.);
         frameBands = {};
-        if (++frames == durationFrames()) finishStage();
+        samples = 0;
+        ++frames;
+        if (voicedFrames >= neededFrames) finish();
+        else if (frames >= longestCapture) {
+            if (voicedFrames >= enoughFrames) finish();
+            else reject(CalibrationIssue::tooShort);
+        }
         return true;
     }
 };

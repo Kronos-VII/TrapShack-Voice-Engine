@@ -5,12 +5,12 @@ namespace {
 enum Parameter : std::size_t {
     bypass, denoise, gate, tone, compressor, gain, deesser, noiseAmount, gateAmount,
     warmth, compression, target, ceiling, automaticEQ, automaticCompressor,
-    eqLow, eqMid, eqHigh, manualThreshold, manualRatio
+    eqLow, eqMid, eqHigh, manualThreshold, manualRatio, gateThresholdTrim
 };
-constexpr std::array<const char*,20> ids={
+constexpr std::array<const char*,21> ids={
     "bypass","denoise","gate","tone","compressor","gain","deesser","noiseAmount","gateAmount",
     "warmth","compression","target","ceiling","autoEQ","autoCompressor",
-    "eqLow","eqMid","eqHigh","compressorThreshold","compressorRatio"
+    "eqLow","eqMid","eqHigh","compressorThreshold","compressorRatio","gateThresholdTrim"
 };
 }
 VoiceProcessor::VoiceProcessor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::mono(),true).withOutput("Output",juce::AudioChannelSet::mono(),true)),params(*this,nullptr,"TVE_STATE",layout()){
@@ -32,6 +32,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout VoiceProcessor::layout(){
     f(ids[eqHigh],"High EQ",-6,6,.1f,0);
     f(ids[manualThreshold],"Compressor Threshold",-45,-6,.5f,-20);
     f(ids[manualRatio],"Compressor Ratio",1,6,.1f,2.5f);
+    f(ids[gateThresholdTrim],"Gate Threshold Trim",-9,12,.5f,0);
     return p;
 }
 bool VoiceProcessor::isBusesLayoutSupported(const BusesLayout& l) const{
@@ -58,6 +59,7 @@ void VoiceProcessor::process(juce::AudioBuffer<float>& b,bool forceBypass){
     s.deesser=read(deesser)>.5f;
     s.noiseAmount=read(noiseAmount);
     s.gateAmount=read(gateAmount);
+    s.gateThresholdTrimDb=read(gateThresholdTrim);
     s.warmth=read(warmth);
     s.compression=read(compression);
     s.targetDb=read(target);
@@ -88,6 +90,9 @@ void VoiceProcessor::getStateInformation(juce::MemoryBlock& dest){
     state.setProperty("calEQMid",calibration.eqDb[1],nullptr);
     state.setProperty("calEQHigh",calibration.eqDb[2],nullptr);
     state.setProperty("calEQMeasured",calibration.eqMeasured,nullptr);
+    const auto voice=engine.learnedVoice();
+    state.setProperty("gateVoice",voice.levelDb,nullptr);
+    state.setProperty("gateVoiceLowEnd",voice.lowEndDb,nullptr);
     if(auto xml=state.createXml())copyXmlToBinary(*xml,dest);
 }
 void VoiceProcessor::setStateInformation(const void* data,int size){
@@ -104,6 +109,8 @@ void VoiceProcessor::setStateInformation(const void* data,int size){
                  static_cast<float>(state.getProperty("calEQHigh",0.f))},
                 static_cast<bool>(state.getProperty("calEQMeasured",false))
             });
+            engine.restoreVoice({static_cast<float>(state.getProperty("gateVoice",tve::SpeechGate::unknown)),
+                                 static_cast<float>(state.getProperty("gateVoiceLowEnd",tve::SpeechGate::unknown))});
             // An older preset must load new controls at their defaults even
             // when replacing a session with different manual settings.
             for(std::size_t i=automaticEQ;i<ids.size();++i){

@@ -10,6 +10,8 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 35
+    outputs:
+      version: ${{ steps.project.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Read project version
@@ -18,23 +20,41 @@ jobs:
         run: |
           $version = ./TrapShack-Windows.ps1 -Action Version
           "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Configure, build, test
+      - name: Build and validate with the Windows launcher
         shell: pwsh
-        run: ./Build-Windows.ps1
-      - name: Validate VST3 host integration
-        uses: Tracktion/pluginval/validate@37d6a37bc752606c524f7f3febffc73e0945a740 # v2.0.0-beta3
-        with:
-          plugins: build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3
-          pluginval-version: v2.0.0-beta3
-          strictness-level: 5
-          report-dir: pluginval-reports
-          args: --skip-gui-tests
+        run: ./TrapShack-Windows.ps1 -Action Build
+      - name: Test bundle install and update in a temporary directory
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'trapshack-install-test'
+          $common = Join-Path $env:LOCALAPPDATA 'Programs/Common'
+          $bundle = Join-Path $common 'VST3/TrapShack Voice Engine.vst3'
+          $binary = 'Contents/x86_64-win/TrapShack Voice Engine.vst3'
+          $builtModule = Join-Path $PWD "build/TrapShackVoiceEngine_artefacts/Release/VST3/TrapShack Voice Engine.vst3/$binary"
+          $installedModule = Join-Path $bundle $binary
+          $expectedHash = (Get-FileHash -LiteralPath $builtModule).Hash
+
+          ./Install-Preview.ps1
+          if ((Get-FileHash -LiteralPath $installedModule).Hash -ne $expectedHash) {
+            throw 'Installed VST3 differs from the validated build.'
+          }
+          New-Item -ItemType File -Path (Join-Path $bundle 'previous-install.marker') | Out-Null
+          ./Install-Preview.ps1 -Update
+          $backupRoot = Join-Path $common 'TrapShack Voice Engine Backups'
+          $backups = @(Get-ChildItem -LiteralPath $backupRoot -Directory)
+          if ($backups.Count -ne 1 -or
+              -not (Test-Path -LiteralPath (Join-Path $backups[0].FullName 'previous-install.marker')) -or
+              (Test-Path -LiteralPath (Join-Path $bundle 'previous-install.marker')) -or
+              (Get-FileHash -LiteralPath $installedModule).Hash -ne $expectedHash) {
+            throw 'The update did not preserve the previous bundle and install the validated build.'
+          }
       - name: Upload validation reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Windows-pluginval-reports-v${{ steps.project.outputs.version }}
-          path: pluginval-reports/
+          path: build/.launcher/pluginval-*.xml
+          include-hidden-files: true
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
@@ -43,3 +63,59 @@ jobs:
             build/TrapShackVoiceEngine_artefacts/Release/VST3/
             build/TrapShackVoiceEngine_artefacts/Release/Standalone/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-kit
+          path: dist/TrapShack-Voice-Engine-v${{ steps.project.outputs.version }}-kit.zip
+          if-no-files-found: error
+
+  # A new version on main becomes a GitHub release once the build above passes.
+  # A version that already has a release is left alone.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+      KIT: TrapShack-Voice-Engine-v${{ needs.build.outputs.version }}-kit.zip
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-kit
+      - name: Publish the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing=$(gh api "repos/$GH_REPO/releases" --paginate --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<<"$existing"; then
+            echo "::notice::$TAG is already released. Raise the version in CMakeLists.txt to release again."
+            exit 0
+          fi
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<<"$tags"; then
+            tagged=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::$TAG points to $tagged, but this build is $GITHUB_SHA."
+              exit 1
+            fi
+          fi
+          sha256sum "$KIT" > "$KIT.sha256"
+          cat > notes.md <<'NOTES'
+          **Install or update (Windows x64)**
+
+          1. Download the kit zip below and extract all of it.
+          2. Close Wave Link.
+          3. Run `TrapShack-Tools.bat`, choose **3**, and approve the administrator prompt.
+          4. Open Wave Link and add TrapShack Voice Engine to your mic.
+
+          This build passed the project's tests and pluginval on GitHub.
+          NOTES
+          gh release create "$TAG" "$KIT" "$KIT.sha256" --target "$GITHUB_SHA" \
+            --title "TrapShack Voice Engine $TAG" --notes-file notes.md --generate-notes --latest
