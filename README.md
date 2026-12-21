@@ -32,6 +32,8 @@ Install Visual Studio 2022 Build Tools with **Desktop development with C++** and
 
 The first build downloads pinned JUCE and the launcher downloads a checksum-verified copy of pluginval. Automated validation runs at strictness 5 with GUI tests disabled. For a manual host smoke check, open the editor in Wave Link and test live audio, bypass and state restoration.
 
+Options **1** and **2** also save a ready-to-share kit in `dist/`. After option **4**, GitHub builds and tests the new version again and then publishes that kit on the [Releases page](https://github.com/Kronos-VII/TrapShack-Voice-Engine/releases). Nothing is released if the build or a test fails. Merging a pull request that raises the version does the same. A version is released only once.
+
 The launcher uses the version in `CMakeLists.txt`. Build and install keep that version. Publish increases the patch number, for example `0.3.0 → 0.3.1`, and the tag and GitHub Actions artifacts use that same number. Use an existing clone if the GitHub repository already contains commits. For a new, empty repository, the launcher sets up the local checkout on the first publish. Git for Windows may ask you to sign in. The release commit stages the listed project source, tests, documentation, and workflow paths. Review the list before confirming.
 
 For scripted builds, use `Build-Windows.ps1` directly. It supports `-CoreOnly`, `-Jobs` and `-JucePath`. To validate by hand, open the built `TrapShack Voice Engine.vst3` bundle in pluginval.

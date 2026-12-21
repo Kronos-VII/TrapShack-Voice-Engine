@@ -97,9 +97,47 @@ function Test-BuiltPlugin {
     Write-Host "Validation passed. Report: $report" -ForegroundColor Green
 }
 
+# The same kit goes to dist on this PC and to GitHub Releases.
+function New-ReleaseKit {
+    $version = (Get-ProjectVersion).ToString()
+    $module = 'Contents/x86_64-win/TrapShack Voice Engine.vst3'
+    $bundlePath = 'build/TrapShackVoiceEngine_artefacts/Release/VST3'
+    $dist = Join-Path $PSScriptRoot 'dist'
+    $kit = Join-Path $dist "TrapShack-Voice-Engine-v$version-kit.zip"
+    $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+    $staging = Join-Path $tools ('kit-' + [Guid]::NewGuid().ToString('N'))
+    $root = Join-Path $staging 'TrapShackVoiceEngine'
+    $check = Join-Path $staging 'check'
+    New-Item -ItemType Directory -Path $dist, $check, (Join-Path $root $bundlePath) -Force | Out-Null
+    try {
+        foreach ($item in $releasePaths) {
+            $parent = Split-Path -Parent (Join-Path $root $item)
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $item) -Destination $parent -Recurse
+        }
+        Get-ChildItem -LiteralPath $root -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+        Copy-Item -LiteralPath $bundle -Destination (Join-Path $root $bundlePath) -Recurse
+
+        $new = Join-Path $staging 'kit.zip'
+        & $tar -a -cf $new -C $staging 'TrapShackVoiceEngine'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the release kit.' }
+        & $tar -xf $new -C $check
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read the release kit back.' }
+        $packed = Join-Path $check "TrapShackVoiceEngine/$bundlePath/TrapShack Voice Engine.vst3/$module"
+        if ((Get-FileHash -LiteralPath $packed).Hash -ne (Get-FileHash -LiteralPath (Join-Path $bundle $module)).Hash) {
+            throw 'The plugin in the release kit differs from the validated build.'
+        }
+        Move-Item -LiteralPath $new -Destination $kit -Force
+    } finally {
+        Remove-Item -LiteralPath $staging -Recurse -Force
+    }
+    Write-Host "Release kit: $kit" -ForegroundColor Green
+}
+
 function Build-Plugin {
     & $builder
     Test-BuiltPlugin
+    New-ReleaseKit
 }
 
 function Install-Plugin {
@@ -210,8 +248,9 @@ function Push-Release {
     } catch {
         throw "The release commit and tag are saved locally. Fix the Git error above, then choose Retry GitHub push to send $Tag without another version bump."
     }
-    Write-Host "Pushed $Tag. Find the validated Windows artifact in GitHub Actions:" -ForegroundColor Green
-    Write-Host "$repository/actions"
+    Write-Host "Pushed $Tag. GitHub now builds and tests it, then publishes it here:" -ForegroundColor Green
+    Write-Host "$repository/releases"
+    Write-Host "Progress: $repository/actions"
 }
 
 function Publish-Update {

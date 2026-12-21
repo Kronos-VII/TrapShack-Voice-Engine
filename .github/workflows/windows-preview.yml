@@ -10,6 +10,8 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 35
+    outputs:
+      version: ${{ steps.project.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Read project version
@@ -61,3 +63,59 @@ jobs:
             build/TrapShackVoiceEngine_artefacts/Release/VST3/
             build/TrapShackVoiceEngine_artefacts/Release/Standalone/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-kit
+          path: dist/TrapShack-Voice-Engine-v${{ steps.project.outputs.version }}-kit.zip
+          if-no-files-found: error
+
+  # A new version on main becomes a GitHub release once the build above passes.
+  # A version that already has a release is left alone.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+      KIT: TrapShack-Voice-Engine-v${{ needs.build.outputs.version }}-kit.zip
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-kit
+      - name: Publish the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing=$(gh api "repos/$GH_REPO/releases" --paginate --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<<"$existing"; then
+            echo "::notice::$TAG is already released. Raise the version in CMakeLists.txt to release again."
+            exit 0
+          fi
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<<"$tags"; then
+            tagged=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::$TAG points to $tagged, but this build is $GITHUB_SHA."
+              exit 1
+            fi
+          fi
+          sha256sum "$KIT" > "$KIT.sha256"
+          cat > notes.md <<'NOTES'
+          **Install or update (Windows x64)**
+
+          1. Download the kit zip below and extract all of it.
+          2. Close Wave Link.
+          3. Run `TrapShack-Tools.bat`, choose **3**, and approve the administrator prompt.
+          4. Open Wave Link and add TrapShack Voice Engine to your mic.
+
+          This build passed the project's tests and pluginval on GitHub.
+          NOTES
+          gh release create "$TAG" "$KIT" "$KIT.sha256" --target "$GITHUB_SHA" \
+            --title "TrapShack Voice Engine $TAG" --notes-file notes.md --generate-notes --latest
